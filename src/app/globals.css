@@ -84,6 +84,13 @@ kbd,
   outline-offset: 2px;
 }
 
+/* Le champ de recherche gère son propre bouton d'effacement. */
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 /* Barre de défilement discrète (WebKit / Firefox). */
 .scroll-slim {
   scrollbar-width: thin;
