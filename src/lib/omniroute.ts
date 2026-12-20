@@ -5,56 +5,14 @@
  * importé QUE depuis des route handlers / du code serveur, jamais depuis un
  * composant client ("use client").
  */
-import {
-  apiErrorBody,
-  type ApiErrorBody,
-  type ApiErrorCode,
-  type ApiChatMessage,
-} from "./types";
+import { ApiError } from "./api-error";
+import type { ApiChatMessage } from "./types";
 
 /** URL par défaut d'OmniRoute en local (voir .env.example). */
 const DEFAULT_BASE_URL = "http://localhost:20128/v1";
 
 /** Délai maximal d'attente des en-têtes de réponse d'OmniRoute (connexion + routage). */
 const CONNECT_TIMEOUT_MS = 30_000;
-
-const DEFAULT_ERROR_MESSAGES: Record<ApiErrorCode, string> = {
-  CONFIG: "Le serveur n'est pas configuré : renseignez OMNIROUTE_BASE_URL et OMNIROUTE_API_KEY dans .env.local.",
-  FORBIDDEN_ORIGIN: "Requête refusée : origine non autorisée.",
-  INVALID_REQUEST: "Requête invalide.",
-  AUTH: "Clé API OmniRoute refusée. Vérifiez OMNIROUTE_API_KEY dans .env.local.",
-  RATE_LIMIT:
-    "Quota épuisé chez les fournisseurs (429). Réessayez dans quelques instants ou changez de modèle.",
-  NO_PROVIDER:
-    "Aucun fournisseur éligible n'est disponible pour le moment (503). Vérifiez vos fournisseurs connectés dans OmniRoute.",
-  UNREACHABLE:
-    "Impossible de joindre OmniRoute. Vérifiez qu'il est démarré et que OMNIROUTE_BASE_URL est correcte.",
-  TIMEOUT:
-    "OmniRoute n'a pas répondu à temps. Le service est peut-être surchargé : réessayez.",
-  UPSTREAM: "OmniRoute a renvoyé une erreur inattendue.",
-};
-
-/** Erreur applicative portant un statut HTTP et un code normalisé. */
-export class ProxyError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: ApiErrorCode,
-    message?: string,
-    public readonly detail?: string,
-  ) {
-    super(message ?? DEFAULT_ERROR_MESSAGES[code]);
-    this.name = "ProxyError";
-  }
-
-  /** Convertit l'erreur en réponse JSON propre, sans jamais exposer de secret. */
-  toResponse(): Response {
-    const body: ApiErrorBody = apiErrorBody(this.code, this.message, this.detail);
-    return Response.json(body, {
-      status: this.status,
-      headers: { "Cache-Control": "no-store" },
-    });
-  }
-}
 
 export interface OmniRouteConfig {
   /** URL de base normalisée, sans slash final, ex. http://localhost:20128/v1 */
@@ -64,7 +22,7 @@ export interface OmniRouteConfig {
 
 /**
  * Lit la configuration OmniRoute depuis process.env (jamais depuis le client).
- * Lève une ProxyError CONFIG si la clé est absente.
+ * Lève une ApiError CONFIG si la clé est absente.
  */
 export function getOmniRouteConfig(): OmniRouteConfig {
   const baseUrl = (process.env.OMNIROUTE_BASE_URL?.trim() || DEFAULT_BASE_URL).replace(
@@ -73,13 +31,13 @@ export function getOmniRouteConfig(): OmniRouteConfig {
   );
   const apiKey = process.env.OMNIROUTE_API_KEY?.trim();
   if (!apiKey) {
-    throw new ProxyError(500, "CONFIG");
+    throw new ApiError(500, "CONFIG");
   }
   return { baseUrl, apiKey };
 }
 
 /** Tronque et nettoie un détail technique avant de le renvoyer au client. */
-function sanitizeDetail(raw: string, maxLength = 300): string | undefined {
+export function sanitizeDetail(raw: string, maxLength = 300): string | undefined {
   const cleaned = raw.replace(/\s+/g, " ").trim();
   if (!cleaned) return undefined;
   return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned;
@@ -108,12 +66,12 @@ function extractUpstreamDetail(bodyText: string): string | undefined {
   return sanitizeDetail(text);
 }
 
-/** Traduit un statut d'erreur OmniRoute en ProxyError claire pour l'utilisateur. */
-export function mapUpstreamError(status: number, bodyText: string): ProxyError {
+/** Traduit un statut d'erreur OmniRoute en ApiError claire pour l'utilisateur. */
+export function mapUpstreamError(status: number, bodyText: string): ApiError {
   const detail = extractUpstreamDetail(bodyText);
 
   if (status === 401 || status === 403) {
-    return new ProxyError(
+    return new ApiError(
       401,
       "AUTH",
       "Clé API OmniRoute refusée. Vérifiez OMNIROUTE_API_KEY dans .env.local.",
@@ -121,15 +79,15 @@ export function mapUpstreamError(status: number, bodyText: string): ProxyError {
     );
   }
   if (status === 429) {
-    return new ProxyError(429, "RATE_LIMIT", undefined, detail);
+    return new ApiError(429, "RATE_LIMIT", undefined, detail);
   }
   if (status === 503) {
-    return new ProxyError(503, "NO_PROVIDER", undefined, detail);
+    return new ApiError(503, "NO_PROVIDER", undefined, detail);
   }
   if (status === 504) {
-    return new ProxyError(504, "TIMEOUT", undefined, detail);
+    return new ApiError(504, "TIMEOUT", undefined, detail);
   }
-  return new ProxyError(
+  return new ApiError(
     status >= 500 ? 502 : status,
     "UPSTREAM",
     `OmniRoute a renvoyé une erreur (${status}).`,
@@ -148,6 +106,32 @@ function describeFetchError(error: unknown): string | undefined {
   return sanitizeDetail(error.name === "TypeError" ? "" : error.message);
 }
 
+/** Extrait le texte d'un contenu qui peut être une chaîne ou un tableau de parties. */
+function contentToText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const text = (part as { text?: unknown }).text;
+          if (typeof text === "string") return text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+/** Extrait le texte d'une réponse non streamée `/chat/completions` (choices[0].message.content). */
+export function extractCompletionText(payload: unknown): string {
+  const record = (payload ?? {}) as {
+    choices?: { message?: { content?: unknown } }[];
+  };
+  return contentToText(record.choices?.[0]?.message?.content);
+}
+
 export interface UpstreamChatRequest {
   model: string;
   messages: ApiChatMessage[];
@@ -157,7 +141,7 @@ export interface UpstreamChatRequest {
 
 /**
  * Envoie une requête /chat/completions en streaming à OmniRoute.
- * Retourne la réponse amont (statut 2xx, corps SSE) ou lève une ProxyError.
+ * Retourne la réponse amont (statut 2xx, corps SSE) ou lève une ApiError.
  *
  * @param signal Signal d'annulation du client : annule aussi l'appel amont.
  */
@@ -194,13 +178,13 @@ export async function requestChatCompletion(
   } catch (error) {
     clearTimeout(timer);
     if (timedOut) {
-      throw new ProxyError(504, "TIMEOUT");
+      throw new ApiError(504, "TIMEOUT");
     }
     if (signal.aborted) {
       // Le client a fermé la connexion : inutile de générer une réponse.
-      throw new ProxyError(499, "UPSTREAM", "Requête annulée par le client.");
+      throw new ApiError(499, "UPSTREAM", "Requête annulée par le client.");
     }
-    throw new ProxyError(502, "UNREACHABLE", undefined, describeFetchError(error));
+    throw new ApiError(502, "UNREACHABLE", undefined, describeFetchError(error));
   }
 
   // En-têtes reçus : on lève le délai de connexion. Le signal client reste,
@@ -214,7 +198,7 @@ export async function requestChatCompletion(
   }
 
   if (!upstream.body) {
-    throw new ProxyError(502, "UPSTREAM", "OmniRoute a renvoyé une réponse vide.");
+    throw new ApiError(502, "UPSTREAM", "OmniRoute a renvoyé une réponse vide.");
   }
 
   return upstream;

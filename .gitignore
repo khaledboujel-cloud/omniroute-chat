@@ -42,3 +42,6 @@ next-env.d.ts
 
 # exception : le modèle de variables d’environnement est versionné
 !.env.example
+
+# base SQLite locale (créée automatiquement au premier lancement)
+/data

@@ -1,64 +1,73 @@
 /**
- * POST /api/chat — proxy SSE sécurisé vers OmniRoute.
+ * POST /api/chat — envoi d'un message et génération de la réponse en streaming.
  *
- * Le navigateur n'envoie que le modèle et l'historique des messages ; la clé
- * API OmniRoute est ajoutée ici, côté serveur, et n'est jamais renvoyée.
- * La réponse est un flux `text/event-stream` relayé au fil de l'eau.
+ * Le client n'envoie que `{ conversationId, content }` (et éventuellement
+ * `model`). Le serveur est la seule source de vérité de l'historique :
+ *   1. il crée la conversation si `conversationId` est absent (titre de repli
+ *      dérivé du premier message) et enregistre le message utilisateur ;
+ *   2. il lance en parallèle la génération IA du titre (jamais attendue avant
+ *      le streaming, jamais bloquante pour l'affichage de la réponse) ;
+ *   3. il relit tout l'historique en base et appelle OmniRoute en `stream: true` ;
+ *   4. il relaie le flux SSE tout en accumulant le texte de la réponse, puis
+ *      enregistre le message assistant à la fin (ou à l'arrêt), sauf s'il est vide.
+ *
+ * La clé API OmniRoute est ajoutée ici, côté serveur, et n'est jamais renvoyée.
+ * La réponse porte l'en-tête `X-Conversation-Id` (y compris en cas d'erreur
+ * après création) et un événement SSE `event: title` émis après `[DONE]`.
  */
+import { randomUUID } from "node:crypto";
+import { ApiError, errorResponse, readJsonBody } from "@/lib/api-error";
 import {
+  addMessage,
+  createConversation,
+  getConversation,
+  getMessages,
+} from "@/lib/db/conversations";
+import { assertSameOrigin } from "@/lib/http";
+import {
+  extractCompletionText,
   getOmniRouteConfig,
   mapUpstreamError,
-  ProxyError,
   requestChatCompletion,
   type UpstreamChatRequest,
 } from "@/lib/omniroute";
-import {
-  DEFAULT_MODEL,
-  type ApiChatMessage,
-  type ChatRole,
-} from "@/lib/types";
+import { parseStreamChunk, SseParser, type SseEvent } from "@/lib/sse";
+import { deriveFallbackTitle, generateAndStoreTitle } from "@/lib/title";
+import { DEFAULT_MODEL } from "@/lib/types";
+import { isConversationId } from "@/lib/validation";
 
 // Note : le runtime Node.js est le défaut des route handlers ; l'export
 // `runtime` est interdit ici car `cacheComponents` est activé dans next.config.ts.
 
-/** Limites de validation (protection simple contre les abus volumineux). */
-const MAX_MESSAGES = 100;
 const MAX_CONTENT_CHARS = 100_000;
-const MAX_TOTAL_CHARS = 400_000;
 const MODEL_PATTERN = /^[A-Za-z0-9._:/@-]{1,120}$/;
-const ALLOWED_ROLES: readonly ChatRole[] = ["system", "user", "assistant"];
 
-/** En-têtes d'une réponse SSE : pas de mise en cache ni de mise en tampon proxy. */
-const SSE_HEADERS: HeadersInit = {
+/** En-têtes de base d'une réponse SSE (pas de cache ni de mise en tampon proxy). */
+const SSE_BASE_HEADERS: Record<string, string> = {
   "Content-Type": "text/event-stream; charset=utf-8",
   "Cache-Control": "no-cache, no-transform",
   Connection: "keep-alive",
   "X-Accel-Buffering": "no",
 };
 
-/**
- * Refuse les appels navigateur provenant d'une autre origine (protection
- * simple contre l'utilisation de notre proxy depuis un site tiers).
- * Les clients sans en-tête Origin (curl, tests serveur) restent autorisés.
- */
-function isSameOrigin(request: Request): boolean {
-  const origin = request.headers.get("origin");
-  if (!origin) return true;
-  const host =
-    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
-    request.headers.get("host");
-  if (!host) return false;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
-  }
+function sseHeaders(conversationId: string): Record<string, string> {
+  return { ...SSE_BASE_HEADERS, "X-Conversation-Id": conversationId };
 }
 
-/** Valide et normalise le corps de la requête ; lève une ProxyError 400 sinon. */
-function parseChatRequest(body: unknown): UpstreamChatRequest {
+/* -------------------------------------------------------------------------- */
+/* Validation du corps                                                        */
+/* -------------------------------------------------------------------------- */
+
+interface ChatInput {
+  conversationId: string | null;
+  content: string;
+  model: string;
+}
+
+/** Valide et normalise le corps ; lève une ApiError 400 sinon. */
+function parseChatRequest(body: unknown): ChatInput {
   const invalid = (message: string): never => {
-    throw new ProxyError(400, "INVALID_REQUEST", message);
+    throw new ApiError(400, "INVALID_REQUEST", message);
   };
 
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -66,7 +75,25 @@ function parseChatRequest(body: unknown): UpstreamChatRequest {
   }
   const raw = body as Record<string, unknown>;
 
-  // --- Modèle -------------------------------------------------------------
+  // --- Conversation cible (absente = nouvelle conversation) ---------------
+  let conversationId: string | null = null;
+  if (raw.conversationId !== undefined && raw.conversationId !== null) {
+    if (!isConversationId(raw.conversationId)) {
+      return invalid("Le champ « conversationId » est invalide.");
+    }
+    conversationId = raw.conversationId;
+  }
+
+  // --- Message utilisateur -------------------------------------------------
+  if (typeof raw.content !== "string" || raw.content.trim().length === 0) {
+    return invalid("Le champ « content » doit être une chaîne non vide.");
+  }
+  const content = raw.content.trim();
+  if (content.length > MAX_CONTENT_CHARS) {
+    return invalid("Le message dépasse la taille maximale autorisée.");
+  }
+
+  // --- Modèle (sélecteur à venir ; « auto » par défaut) --------------------
   let model = DEFAULT_MODEL;
   if (raw.model !== undefined && raw.model !== null) {
     if (typeof raw.model !== "string" || !MODEL_PATTERN.test(raw.model.trim())) {
@@ -75,88 +102,137 @@ function parseChatRequest(body: unknown): UpstreamChatRequest {
     model = raw.model.trim();
   }
 
-  // --- Messages -----------------------------------------------------------
-  if (!Array.isArray(raw.messages) || raw.messages.length === 0) {
-    return invalid("Le champ « messages » doit être un tableau non vide.");
-  }
-  if (raw.messages.length > MAX_MESSAGES) {
-    return invalid(`Trop de messages (maximum ${MAX_MESSAGES}).`);
-  }
+  return { conversationId, content, model };
+}
 
-  let totalChars = 0;
-  const messages: ApiChatMessage[] = raw.messages.map((item, index) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return invalid(`Message ${index + 1} invalide.`);
-    }
-    const { role, content } = item as Record<string, unknown>;
-    if (typeof role !== "string" || !ALLOWED_ROLES.includes(role as ChatRole)) {
-      return invalid(
-        `Rôle invalide pour le message ${index + 1} (attendu : system, user ou assistant).`,
-      );
-    }
-    if (typeof content !== "string" || content.trim().length === 0) {
-      return invalid(`Le contenu du message ${index + 1} doit être une chaîne non vide.`);
-    }
-    if (content.length > MAX_CONTENT_CHARS) {
-      return invalid(`Le message ${index + 1} dépasse la taille maximale autorisée.`);
-    }
-    totalChars += content.length;
-    return { role: role as ChatRole, content };
-  });
-  if (totalChars > MAX_TOTAL_CHARS) {
-    return invalid("La conversation est trop longue (taille totale dépassée).");
+/* -------------------------------------------------------------------------- */
+/* Persistance de la réponse assistant                                        */
+/* -------------------------------------------------------------------------- */
+
+/** Enregistre le texte accumulé ; un message assistant vide n'est jamais persisté. */
+function persistAssistantMessage(conversationId: string, rawText: string): void {
+  const content = rawText.trim();
+  if (!content) return;
+  try {
+    addMessage(conversationId, "assistant", content);
+  } catch (error) {
+    // Ex. conversation supprimée pendant la génération : on n'interrompt pas le flux.
+    console.warn(
+      `[api/chat] Réponse non enregistrée : ${error instanceof Error ? error.message : "erreur inconnue"}`,
+    );
   }
+}
 
-  // --- Paramètres d'inférence optionnels ----------------------------------
-  const payload: UpstreamChatRequest = { model, messages };
-
-  if (raw.temperature !== undefined && raw.temperature !== null) {
-    const t = raw.temperature;
-    if (typeof t !== "number" || !Number.isFinite(t) || t < 0 || t > 2) {
-      return invalid("Le champ « temperature » doit être un nombre entre 0 et 2.");
+/** Envoie l'événement SSE `title` si un titre a été obtenu (jamais bloquant). */
+async function sendTitleEvent(
+  titlePromise: Promise<string | null>,
+  send: (payload: string) => void,
+): Promise<void> {
+  try {
+    const title = await titlePromise;
+    if (title) {
+      send(`event: title\ndata: ${JSON.stringify({ title })}\n\n`);
     }
-    payload.temperature = t;
+  } catch {
+    // Le titre de repli est déjà en base : rien d'autre à faire.
   }
+}
 
-  if (raw.max_tokens !== undefined && raw.max_tokens !== null) {
-    const m = raw.max_tokens;
-    if (typeof m !== "number" || !Number.isInteger(m) || m < 1 || m > 200_000) {
-      return invalid("Le champ « max_tokens » doit être un entier positif.");
-    }
-    payload.max_tokens = m;
+/* -------------------------------------------------------------------------- */
+/* Relais SSE avec accumulation du texte                                      */
+/* -------------------------------------------------------------------------- */
+
+interface RelayOptions {
+  upstreamBody: ReadableStream<Uint8Array>;
+  conversationId: string;
+  titlePromise: Promise<string | null>;
+}
+
+function closeQuietly(controller: ReadableStreamDefaultController<Uint8Array>): void {
+  try {
+    controller.close();
+  } catch {
+    // Flux déjà fermé ou annulé.
   }
-
-  return payload;
 }
 
 /**
- * Relaie le flux SSE amont tel quel. Si le client se déconnecte (ou si le
- * flux amont est coupé), la lecture est annulée : `request.signal` branché sur
- * le fetch amont interrompt aussi la génération chez OmniRoute.
+ * Relaie les octets SSE d'OmniRoute au client tout en accumulant les deltas
+ * `choices[0].delta.content`. À la fin du flux (ou à l'annulation), le texte
+ * accumulé est enregistré. Le titre IA est émis après la fin de la réponse.
  */
-function relaySseStream(upstreamBody: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+function relayAssistantStream({
+  upstreamBody,
+  conversationId,
+  titlePromise,
+}: RelayOptions): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const parser = new SseParser();
+
+  let assistantText = "";
+  let finalized = false;
+
+  /** Accumule le texte des événements SSE standards (type `message`). */
+  const accumulate = (events: SseEvent[]) => {
+    for (const event of events) {
+      if (event.event !== "message") continue;
+      const { text } = parseStreamChunk(event.data);
+      if (text) assistantText += text;
+    }
+  };
+
+  /** Enregistre la réponse une seule fois (fin normale, erreur amont ou arrêt). */
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
+    persistAssistantMessage(conversationId, assistantText);
+  };
+
+  const sendText = (controller: ReadableStreamDefaultController<Uint8Array>, payload: string) => {
+    try {
+      controller.enqueue(encoder.encode(payload));
+    } catch {
+      // Flux aval annulé pendant l'attente du titre.
+    }
+  };
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
-        controller.enqueue(value);
+        chunk = await reader.read();
       } catch {
-        // Flux amont interrompu (annulation client ou coupure OmniRoute) :
-        // on ferme proprement le flux descendant.
-        try {
-          controller.close();
-        } catch {
-          // Flux déjà fermé.
-        }
+        // Flux amont interrompu (annulation client ou coupure OmniRoute).
+        finalize();
+        closeQuietly(controller);
+        return;
       }
+
+      if (!chunk.done) {
+        accumulate(parser.push(decoder.decode(chunk.value, { stream: true })));
+        try {
+          controller.enqueue(chunk.value);
+        } catch {
+          // Flux aval annulé : le cancel() se charge de l'enregistrement.
+        }
+        return;
+      }
+
+      // Fin du flux amont : on traite les données résiduelles puis on enregistre.
+      accumulate(parser.push(decoder.decode()));
+      accumulate(parser.flush());
+      finalize();
+
+      // Titre IA : émis APRÈS `[DONE]`, donc sans retarder l'affichage de la réponse.
+      await sendTitleEvent(titlePromise, (payload) => sendText(controller, payload));
+      closeQuietly(controller);
     },
     cancel() {
-      // Le client a annulé la lecture : on libère la connexion amont.
+      // Client parti (bouton « Arrêter la génération ») : le fetch amont est
+      // annulé via le signal de la requête ; on conserve le texte déjà reçu.
+      finalize();
       void reader.cancel().catch(() => {});
     },
   });
@@ -164,96 +240,134 @@ function relaySseStream(upstreamBody: ReadableStream<Uint8Array>): ReadableStrea
 
 /**
  * Certains fournisseurs peuvent ignorer `stream: true` et renvoyer une réponse
- * JSON complète. On la convertit alors en un unique événement SSE compatible,
- * pour que le client n'ait qu'un seul format à gérer.
+ * JSON complète : on la convertit en un unique événement SSE compatible, puis
+ * on émet le titre quand il est prêt.
  */
-async function convertNonStreamingResponse(upstream: Response): Promise<Response> {
-  const text = await upstream.text();
-  let data: unknown;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    throw new ProxyError(
-      502,
-      "UPSTREAM",
-      "OmniRoute a renvoyé une réponse dans un format inattendu.",
-    );
-  }
-
-  const record = (data ?? {}) as {
-    choices?: { message?: { content?: unknown } }[];
-    error?: unknown;
-  };
-
-  if (record.error) {
-    // Erreur glissée dans une réponse 200 : on la traduit comme une erreur amont.
-    throw mapUpstreamError(502, text);
-  }
-
-  const rawContent = record.choices?.[0]?.message?.content;
-  const content =
-    typeof rawContent === "string"
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent
-            .map((part) =>
-              part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
-                ? (part as { text: string }).text
-                : "",
-            )
-            .join("")
-        : "";
+function createNonStreamingSseStream(
+  conversationId: string,
+  content: string,
+  titlePromise: Promise<string | null>,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  persistAssistantMessage(conversationId, content);
 
   const chunk = {
     object: "chat.completion.chunk",
     choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }],
   };
-  const body = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`;
-  return new Response(body, { status: 200, headers: SSE_HEADERS });
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const sendText = (payload: string) => {
+        try {
+          controller.enqueue(encoder.encode(payload));
+        } catch {
+          // Flux annulé.
+        }
+      };
+      sendText(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      await sendTitleEvent(titlePromise, sendText);
+      closeQuietly(controller);
+    },
+  });
 }
 
+/* -------------------------------------------------------------------------- */
+/* Handler                                                                    */
+/* -------------------------------------------------------------------------- */
+
 export async function POST(request: Request) {
+  // Renseigné dès que la conversation existe : sert à l'en-tête X-Conversation-Id
+  // même si une erreur survient ensuite (OmniRoute injoignable, 429…).
+  let conversationId: string | null = null;
+
   try {
-    if (!isSameOrigin(request)) {
-      throw new ProxyError(403, "FORBIDDEN_ORIGIN");
+    assertSameOrigin(request);
+    const input = parseChatRequest(await readJsonBody(request));
+
+    // Configuration vérifiée avant toute écriture en base.
+    const config = getOmniRouteConfig();
+
+    // 1. Conversation cible + message utilisateur (source de vérité).
+    let fallbackTitle: string | null = null;
+    if (input.conversationId === null) {
+      conversationId = randomUUID();
+      fallbackTitle = deriveFallbackTitle(input.content);
+      createConversation({ id: conversationId, title: fallbackTitle });
+    } else {
+      const existing = getConversation(input.conversationId);
+      if (!existing) {
+        throw new ApiError(404, "NOT_FOUND", "Conversation introuvable.");
+      }
+      conversationId = existing.id;
+    }
+    const activeConversationId = conversationId;
+
+    addMessage(activeConversationId, "user", input.content);
+
+    // 2. Titre IA lancé en parallèle : jamais attendu avant le streaming.
+    const titlePromise: Promise<string | null> = fallbackTitle
+      ? generateAndStoreTitle(activeConversationId, input.content, fallbackTitle)
+      : Promise.resolve(null);
+
+    // 3. Appel amont avec l'historique complet relu depuis la base.
+    const history = getMessages(activeConversationId).map(({ role, content }) => ({
+      role,
+      content,
+    }));
+    const payload: UpstreamChatRequest = { model: input.model, messages: history };
+
+    let upstream: Response;
+    try {
+      upstream = await requestChatCompletion(config, payload, request.signal);
+    } catch (error) {
+      // La génération du titre poursuit son chemin en arrière-plan.
+      void titlePromise.catch(() => {});
+      throw error;
     }
 
-    let rawBody: unknown;
-    try {
-      rawBody = await request.json();
-    } catch {
-      throw new ProxyError(
-        400,
-        "INVALID_REQUEST",
-        "Le corps de la requête doit être un JSON valide.",
+    const headers = sseHeaders(activeConversationId);
+    const contentType = upstream.headers.get("content-type") ?? "";
+
+    // 4a. Réponse amont non streamée : conversion en SSE.
+    if (!contentType.toLowerCase().includes("text/event-stream")) {
+      const text = await upstream.text();
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        void titlePromise.catch(() => {});
+        throw new ApiError(
+          502,
+          "UPSTREAM",
+          "OmniRoute a renvoyé une réponse dans un format inattendu.",
+        );
+      }
+      if (data && typeof data === "object" && "error" in data && (data as { error?: unknown }).error) {
+        void titlePromise.catch(() => {});
+        throw mapUpstreamError(502, text);
+      }
+      const content = extractCompletionText(data);
+      return new Response(
+        createNonStreamingSseStream(activeConversationId, content, titlePromise),
+        { status: 200, headers },
       );
     }
 
-    const payload = parseChatRequest(rawBody);
-    const config = getOmniRouteConfig();
-
-    // L'appel amont est lié au signal du client : s'il clique sur « Arrêter »,
-    // la requête vers OmniRoute est annulée immédiatement.
-    const upstream = await requestChatCompletion(config, payload, request.signal);
-
-    const contentType = upstream.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("text/event-stream")) {
-      return await convertNonStreamingResponse(upstream);
-    }
-
-    return new Response(relaySseStream(upstream.body as ReadableStream<Uint8Array>), {
-      status: 200,
-      headers: SSE_HEADERS,
-    });
-  } catch (error) {
-    if (error instanceof ProxyError) {
-      return error.toResponse();
-    }
-    // Journal serveur minimal : jamais de clé ni de corps de requête.
-    console.error(
-      "[api/chat] Erreur inattendue :",
-      error instanceof Error ? error.message : "erreur inconnue",
+    // 4b. Flux SSE relayé, accumulé et persisté.
+    return new Response(
+      relayAssistantStream({
+        upstreamBody: upstream.body as ReadableStream<Uint8Array>,
+        conversationId: activeConversationId,
+        titlePromise,
+      }),
+      { status: 200, headers },
     );
-    return new ProxyError(500, "UPSTREAM", "Erreur interne inattendue.").toResponse();
+  } catch (error) {
+    return errorResponse(
+      error,
+      "api/chat",
+      conversationId ? { "X-Conversation-Id": conversationId } : undefined,
+    );
   }
 }
