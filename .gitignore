@@ -39,3 +39,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# exception : le modèle de variables d’environnement est versionné
+!.env.example

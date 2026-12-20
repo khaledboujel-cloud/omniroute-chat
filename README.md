@@ -1,36 +1,107 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# OmniRoute Chat
 
-## Getting Started
+Chat IA en français, en streaming, propulsé par [OmniRoute](https://github.com/cheaper-inference/OmniRoute) :
+une passerelle open source (MIT) qui regroupe les offres gratuites de dizaines de fournisseurs d'IA
+derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascule automatique en cas de quota épuisé.
 
-First, run the development server:
+> **État du projet — passe 1 (MVP)** : chat en streaming SSE avec bouton « Arrêter la génération »,
+> proxy serveur sécurisé vers OmniRoute, gestion d'erreurs de base. L'historique, le rendu Markdown,
+> les réglages, l'upload, l'export et Docker arrivent dans les passes suivantes (voir [PLAN.md](PLAN.md)).
+
+## Fonctionnalités disponibles
+
+- 💬 Chat en streaming : les tokens s'affichent en temps réel, bouton **« Arrêter la génération »**.
+- 🔐 Clé API OmniRoute **exclusivement côté serveur** : le navigateur n'appelle que `/api/chat`.
+- 🧭 Modèle `auto` par défaut (OmniRoute choisit le fournisseur gratuit le plus pertinent).
+- ⚠️ Messages d'erreur clairs : OmniRoute injoignable, quota épuisé (429), aucun fournisseur éligible (503)…
+- ⌨️ `Entrée` envoie, `Maj+Entrée` ajoute une ligne ; zone de saisie auto-extensible, auto-scroll intelligent.
+- 📱 Interface responsive, thème clair/sombre selon la préférence système, accessible au clavier.
+
+## Prérequis
+
+- Node.js 20.9 ou plus récent (testé avec Node 24) et npm.
+- OmniRoute installé et démarré (localement ou sur un serveur).
+
+## 1. Installer et démarrer OmniRoute
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install -g omniroute
+omniroute
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+OmniRoute démarre sur [http://localhost:20128](http://localhost:20128) (dashboard) et expose son API
+compatible OpenAI sur `http://localhost:20128/v1`.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 2. Connecter un fournisseur gratuit et créer une clé
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Ouvrez le dashboard : [http://localhost:20128](http://localhost:20128).
+2. Allez dans **Providers** et connectez un fournisseur dont l'offre gratuite vous convient
+   (clé API du fournisseur ou connexion de compte). OmniRoute basculera automatiquement de l'un à
+   l'autre quand un quota est atteint.
+3. Allez dans **API Keys** (ou **Endpoints**) et créez une clé API OmniRoute. Copiez-la : elle ne
+   sera plus affichée en entier.
 
-## Learn More
+Vérification rapide en ligne de commande (remplacez `VOTRE_CLE`) :
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+curl http://localhost:20128/v1/models -H "Authorization: Bearer VOTRE_CLE"
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## 3. Configurer le site
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+cp .env.example .env.local
+```
 
-## Deploy on Vercel
+Éditez ensuite `.env.local` :
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+| Variable | Rôle | Exemple |
+| --- | --- | --- |
+| `OMNIROUTE_BASE_URL` | URL de base de l'API OmniRoute, terminée par `/v1` | `http://localhost:20128/v1` |
+| `OMNIROUTE_API_KEY` | Clé API créée dans le dashboard OmniRoute | `votre_cle_secrete` |
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+> ⚠️ Ces variables ne doivent **jamais** être préfixées par `NEXT_PUBLIC_` : elles ne sont lues que
+> par la route serveur `POST /api/chat`, qui ajoute l'en-tête `Authorization` et relaie le flux SSE.
+> `.env.local` est ignoré par Git.
+
+## 4. Lancer le site
+
+```bash
+npm install
+npm run dev
+```
+
+Ouvrez [http://localhost:3000](http://localhost:3000).
+
+Pour une exécution en mode production :
+
+```bash
+npm run build
+npm start
+```
+
+Autres commandes : `npm run lint` (ESLint) et `npm run typecheck` (TypeScript).
+
+## Dépannage
+
+| Message affiché | Cause probable | Solution |
+| --- | --- | --- |
+| « Impossible de joindre OmniRoute… » | OmniRoute n'est pas démarré ou l'URL est fausse | Lancez `omniroute`, vérifiez `OMNIROUTE_BASE_URL` (doit finir par `/v1`). |
+| « Clé API OmniRoute refusée… » | Clé absente, erronée ou révoquée | Recopiez la clé depuis **API Keys** dans `.env.local`, puis redémarrez le site. |
+| « Quota épuisé chez les fournisseurs (429)… » | Toutes les offres gratuites connectées ont atteint leur quota | Réessayez plus tard ou connectez un autre fournisseur dans OmniRoute. |
+| « Aucun fournisseur éligible… (503) » | Aucun fournisseur connecté / tous en échec | Vérifiez les fournisseurs connectés dans le dashboard OmniRoute. |
+| « Le serveur n'est pas configuré… » | `OMNIROUTE_API_KEY` manquante | Renseignez `.env.local` puis redémarrez le serveur. |
+
+## Architecture (résumé)
+
+- `src/app/api/chat/route.ts` — route serveur : validation, appel à OmniRoute en `stream: true`, relais SSE,
+  propagation de l'annulation, erreurs JSON normalisées.
+- `src/lib/omniroute.ts` — lecture de la configuration secrète, appel amont et traduction des erreurs (401/403, 429, 503, réseau…).
+- `src/lib/sse.ts` — parseur SSE incrémental et extraction des deltas OpenAI côté client.
+- `src/components/Chat.tsx` — état de la conversation, streaming, bouton « Arrêter la génération », auto-scroll, accessibilité.
+- `PLAN.md` — architecture détaillée, contrat d'API et feuille de route des passes suivantes.
+
+## Déploiement
+
+À venir (passe 6) : `Dockerfile` et `docker-compose.yml` pour héberger le site **et** OmniRoute ensemble,
+puisqu'OmniRoute doit être joignable par le serveur Next.js pour que le site fonctionne en ligne.
