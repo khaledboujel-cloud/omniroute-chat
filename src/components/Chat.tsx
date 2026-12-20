@@ -24,23 +24,27 @@ import {
 import {
   conversationsApi,
   isAbortError,
+  modelsApi,
   readApiErrorMessage,
 } from "@/lib/api-client";
 import { parseStreamChunk, SseParser, type SseEvent } from "@/lib/sse";
 import {
-  DEFAULT_MODEL,
   type ConversationMessage,
   type ConversationSummary,
+  type ModelInfo,
   type UiMessage,
 } from "@/lib/types";
+import { useChatSettings } from "@/lib/use-chat-settings";
 import {
   AlertIcon,
   PanelLeftIcon,
   RouteIcon,
   SendIcon,
+  SettingsIcon,
   StopIcon,
 } from "./icons";
 import { MessageList } from "./MessageList";
+import { SettingsPanel } from "./SettingsPanel";
 import { Sidebar } from "./Sidebar";
 
 const FALLBACK_ERROR = "Une erreur inattendue est survenue. Réessayez.";
@@ -147,11 +151,19 @@ export function Chat() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   /* ---------------------------------------------------------------------- */
-  /* État : saisie, génération, barre latérale                               */
+  /* État : saisie, génération, barre latérale, réglages                     */
   /* ---------------------------------------------------------------------- */
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false); // tiroir mobile
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const { settings, updateSettings, resetSettings } = useChatSettings();
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const modelsAbortRef = useRef<AbortController | null>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement>(null);
   // Repli de la barre latérale sur bureau (préférence persistée dans localStorage).
   const sidebarCollapsed = useSyncExternalStore(
     subscribeSidebarPreference,
@@ -244,6 +256,7 @@ export function Chat() {
     () => () => {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       listAbortRef.current?.abort();
+      modelsAbortRef.current?.abort();
     },
     [],
   );
@@ -276,6 +289,77 @@ export function Chat() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [sidebarOpen, closeMobileSidebar]);
+
+  /* ---------------------------------------------------------------------- */
+  /* Réglages et modèles disponibles                                         */
+  /* ---------------------------------------------------------------------- */
+
+  /** Charge la liste des modèles (relayée par /api/models) avec annulation. */
+  const loadModels = useCallback(async () => {
+    modelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelsAbortRef.current = controller;
+    setModelsLoading(true);
+    setModelsError(null);
+    try {
+      const list = await modelsApi.list(controller.signal);
+      if (controller.signal.aborted) return;
+      setModels(list);
+      setModelsLoaded(true);
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) return;
+      setModelsError(
+        error instanceof Error && error.message
+          ? error.message
+          : "Impossible de charger les modèles disponibles.",
+      );
+    } finally {
+      if (modelsAbortRef.current === controller) {
+        modelsAbortRef.current = null;
+        setModelsLoading(false);
+      }
+    }
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setSidebarOpen(false);
+    setSettingsOpen(true);
+    if (!modelsLoaded && !modelsLoading) void loadModels();
+  }, [loadModels, modelsLoaded, modelsLoading]);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    requestAnimationFrame(() => settingsButtonRef.current?.focus());
+  }, []);
+
+  /** Ctrl/Cmd+K : ouvre la barre latérale si besoin et place le focus sur la recherche. */
+  const focusSearch = useCallback(() => {
+    setSettingsOpen(false);
+    if (isDesktop) {
+      if (sidebarCollapsed) setSidebarCollapsedPreference(false);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => document.getElementById("conversation-search")?.focus());
+      });
+    } else {
+      setSidebarOpen(true);
+    }
+  }, [isDesktop, sidebarCollapsed]);
+
+  // Raccourcis clavier globaux : Ctrl/Cmd+, (réglages) et Ctrl/Cmd+K (recherche).
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      if (event.key === ",") {
+        event.preventDefault();
+        openSettings();
+      } else if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        focusSearch();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openSettings, focusSearch]);
 
   /* ---------------------------------------------------------------------- */
   /* Conversation active                                                     */
@@ -511,7 +595,16 @@ export function Chat() {
         const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversationId: targetId, content: text }),
+          body: JSON.stringify({
+            conversationId: targetId,
+            content: text,
+            model: settings.model,
+            ...(settings.systemPrompt.trim()
+              ? { systemPrompt: settings.systemPrompt.trim() }
+              : {}),
+            temperature: settings.temperature,
+            ...(settings.maxTokens !== null ? { maxTokens: settings.maxTokens } : {}),
+          }),
           signal: controller.signal,
         });
 
@@ -574,6 +667,7 @@ export function Chat() {
       loadConversations,
       refreshConversationsSoon,
       releaseStream,
+      settings,
     ],
   );
 
@@ -701,13 +795,20 @@ export function Chat() {
               </>
             )}
           </div>
-          <span
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 font-mono text-xs text-muted"
-            title="Modèle utilisé (le sélecteur arrive dans une prochaine version)"
+          <button
+            ref={settingsButtonRef}
+            type="button"
+            onClick={openSettings}
+            aria-label={`Modèle et réglages du chat (modèle actuel : ${settings.model})`}
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen}
+            title="Modèle et réglages du chat (Ctrl+,)"
+            className="inline-flex max-w-[48vw] shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 font-mono text-xs text-muted transition-colors hover:border-accent/50 hover:bg-surface-strong hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
-            <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
-            {DEFAULT_MODEL}
-          </span>
+            <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden="true" />
+            <span className="truncate">{settings.model}</span>
+            <SettingsIcon className="size-3.5 shrink-0" />
+          </button>
         </header>
 
         {/* Région d'annonces pour lecteurs d'écran -------------------------- */}
@@ -805,6 +906,19 @@ export function Chat() {
           </p>
         </div>
       </div>
+
+      {settingsOpen && (
+        <SettingsPanel
+          settings={settings}
+          onChange={updateSettings}
+          onReset={resetSettings}
+          onClose={closeSettings}
+          models={models}
+          modelsLoading={modelsLoading}
+          modelsError={modelsError}
+          onRetryModels={() => void loadModels()}
+        />
+      )}
     </div>
   );
 }

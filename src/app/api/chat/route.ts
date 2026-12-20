@@ -33,14 +33,20 @@ import {
 } from "@/lib/omniroute";
 import { parseStreamChunk, SseParser, type SseEvent } from "@/lib/sse";
 import { deriveFallbackTitle, generateAndStoreTitle } from "@/lib/title";
-import { DEFAULT_MODEL } from "@/lib/types";
-import { isConversationId } from "@/lib/validation";
+import {
+  DEFAULT_MODEL,
+  MAX_TEMPERATURE,
+  MAX_TOKENS_LIMIT,
+  MIN_TEMPERATURE,
+  SYSTEM_PROMPT_MAX_CHARS,
+  type ApiChatMessage,
+} from "@/lib/types";
+import { isConversationId, isModelId } from "@/lib/validation";
 
 // Note : le runtime Node.js est le défaut des route handlers ; l'export
 // `runtime` est interdit ici car `cacheComponents` est activé dans next.config.ts.
 
 const MAX_CONTENT_CHARS = 100_000;
-const MODEL_PATTERN = /^[A-Za-z0-9._:/@-]{1,120}$/;
 
 /** En-têtes de base d'une réponse SSE (pas de cache ni de mise en tampon proxy). */
 const SSE_BASE_HEADERS: Record<string, string> = {
@@ -62,6 +68,9 @@ interface ChatInput {
   conversationId: string | null;
   content: string;
   model: string;
+  systemPrompt: string;
+  temperature?: number;
+  maxTokens?: number;
 }
 
 /** Valide et normalise le corps ; lève une ApiError 400 sinon. */
@@ -93,16 +102,58 @@ function parseChatRequest(body: unknown): ChatInput {
     return invalid("Le message dépasse la taille maximale autorisée.");
   }
 
-  // --- Modèle (sélecteur à venir ; « auto » par défaut) --------------------
+  // --- Modèle (« auto » par défaut) ----------------------------------------
   let model = DEFAULT_MODEL;
   if (raw.model !== undefined && raw.model !== null) {
-    if (typeof raw.model !== "string" || !MODEL_PATTERN.test(raw.model.trim())) {
+    if (!isModelId(raw.model)) {
       return invalid("Le champ « model » est invalide.");
     }
     model = raw.model.trim();
   }
 
-  return { conversationId, content, model };
+  // --- Prompt système optionnel --------------------------------------------
+  let systemPrompt = "";
+  if (raw.systemPrompt !== undefined && raw.systemPrompt !== null) {
+    if (typeof raw.systemPrompt !== "string") {
+      return invalid("Le champ « systemPrompt » doit être une chaîne de caractères.");
+    }
+    systemPrompt = raw.systemPrompt.trim();
+    if (systemPrompt.length > SYSTEM_PROMPT_MAX_CHARS) {
+      return invalid(
+        `Le prompt système ne doit pas dépasser ${SYSTEM_PROMPT_MAX_CHARS} caractères.`,
+      );
+    }
+  }
+
+  // --- Température (0 à 2) -------------------------------------------------
+  let temperature: number | undefined;
+  if (raw.temperature !== undefined && raw.temperature !== null) {
+    if (typeof raw.temperature !== "number" || !Number.isFinite(raw.temperature)) {
+      return invalid("Le champ « temperature » doit être un nombre.");
+    }
+    if (raw.temperature < MIN_TEMPERATURE || raw.temperature > MAX_TEMPERATURE) {
+      return invalid(
+        `La température doit être comprise entre ${MIN_TEMPERATURE} et ${MAX_TEMPERATURE}.`,
+      );
+    }
+    temperature = raw.temperature;
+  }
+
+  // --- Longueur maximale (entier 1..MAX_TOKENS_LIMIT) ----------------------
+  let maxTokens: number | undefined;
+  if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
+    if (typeof raw.maxTokens !== "number" || !Number.isInteger(raw.maxTokens)) {
+      return invalid("Le champ « maxTokens » doit être un entier.");
+    }
+    if (raw.maxTokens < 1 || raw.maxTokens > MAX_TOKENS_LIMIT) {
+      return invalid(
+        `Le nombre maximal de tokens doit être compris entre 1 et ${MAX_TOKENS_LIMIT}.`,
+      );
+    }
+    maxTokens = raw.maxTokens;
+  }
+
+  return { conversationId, content, model, systemPrompt, temperature, maxTokens };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -311,11 +362,17 @@ export async function POST(request: Request) {
       : Promise.resolve(null);
 
     // 3. Appel amont avec l'historique complet relu depuis la base.
-    const history = getMessages(activeConversationId).map(({ role, content }) => ({
-      role,
-      content,
-    }));
-    const payload: UpstreamChatRequest = { model: input.model, messages: history };
+    //    Le prompt système éventuel est préfixé pour cet appel, sans être persisté
+    //    dans l'historique de la conversation.
+    const history: ApiChatMessage[] = getMessages(activeConversationId).map(
+      ({ role, content }) => ({ role, content }),
+    );
+    const messages: ApiChatMessage[] = input.systemPrompt
+      ? [{ role: "system", content: input.systemPrompt }, ...history]
+      : history;
+    const payload: UpstreamChatRequest = { model: input.model, messages };
+    if (input.temperature !== undefined) payload.temperature = input.temperature;
+    if (input.maxTokens !== undefined) payload.max_tokens = input.maxTokens;
 
     let upstream: Response;
     try {

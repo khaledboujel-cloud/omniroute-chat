@@ -6,6 +6,8 @@ import type {
   ApiErrorBody,
   ConversationDetail,
   ConversationSummary,
+  ModelInfo,
+  ModelsResponse,
 } from "./types";
 
 const FALLBACK_ERROR = "Une erreur inattendue est survenue. Réessayez.";
@@ -112,5 +114,13 @@ export const conversationsApi = {
     return requestJson<void>(`/api/conversations/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+  },
+};
+
+/** Route /api/models — liste des modèles relayée depuis OmniRoute. */
+export const modelsApi = {
+  async list(signal?: AbortSignal): Promise<ModelInfo[]> {
+    const data = await requestJson<ModelsResponse>("/api/models", { signal });
+    return data.models;
   },
 };

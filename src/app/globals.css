@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 /* ---------------------------------------------------------------------------
- * Jetons de thème. Le thème suit pour l'instant la préférence système ;
- * la passe « Réglages » ajoutera un sélecteur clair / sombre / système.
+ * Jetons de thème. Le thème effectif est résolu par le script inline de
+ * layout.tsx et le hook de réglages : <html data-theme="light" | "dark">.
  * ------------------------------------------------------------------------- */
 :root {
   --background: #ffffff;
@@ -34,9 +34,8 @@
   --hl-built: #953800;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #101013;
+:root[data-theme="dark"] {
+  --background: #101013;
     --surface: #18181c;
     --surface-strong: #232329;
     --foreground: #f4f4f5;
@@ -61,9 +60,8 @@
     --hl-number: #79c0ff;
     --hl-comment: #9aa4b2;
     --hl-title: #d2a8ff;
-    --hl-attr: #7ee787;
-    --hl-built: #ffa657;
-  }
+  --hl-attr: #7ee787;
+  --hl-built: #ffa657;
 }
 
 @theme inline {

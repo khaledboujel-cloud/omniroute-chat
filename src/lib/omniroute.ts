@@ -132,6 +132,102 @@ export function extractCompletionText(payload: unknown): string {
   return contentToText(record.choices?.[0]?.message?.content);
 }
 
+/** Modèle tel que listé par OmniRoute (GET /models). */
+export interface UpstreamModel {
+  id: string;
+  ownedBy?: string;
+}
+
+/** Délai maximal accordé à la liste des modèles. */
+const MODELS_TIMEOUT_MS = 10_000;
+
+/** Extrait une liste de modèles d'une réponse OpenAI / OmniRoute aux formats variables. */
+export function extractModelList(payload: unknown): UpstreamModel[] {
+  let items: unknown[] = [];
+  if (Array.isArray(payload)) {
+    items = payload;
+  } else if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    if (Array.isArray(record.data)) items = record.data;
+    else if (Array.isArray(record.models)) items = record.models;
+  }
+
+  const models: UpstreamModel[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    let id: string | null = null;
+    let ownedBy: string | undefined;
+    if (typeof item === "string") {
+      id = item;
+    } else if (item && typeof item === "object") {
+      const record = item as Record<string, unknown>;
+      if (typeof record.id === "string") id = record.id;
+      else if (typeof record.name === "string") id = record.name;
+      if (typeof record.owned_by === "string") ownedBy = record.owned_by;
+      else if (typeof record.ownedBy === "string") ownedBy = record.ownedBy;
+    }
+    const trimmed = id?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    models.push(ownedBy ? { id: trimmed, ownedBy } : { id: trimmed });
+  }
+  return models;
+}
+
+/**
+ * Récupère la liste des modèles disponibles auprès d'OmniRoute (GET /models).
+ * Lève une ApiError normalisée en cas d'échec.
+ */
+export async function requestModelList(
+  config: OmniRouteConfig,
+  signal?: AbortSignal,
+): Promise<UpstreamModel[]> {
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, MODELS_TIMEOUT_MS);
+
+  const combinedSignal = signal
+    ? AbortSignal.any([signal, timeoutController.signal])
+    : timeoutController.signal;
+
+  try {
+    const response = await fetch(`${config.baseUrl}/models`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      signal: combinedSignal,
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw mapUpstreamError(response.status, text.slice(0, 4000));
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new ApiError(502, "UPSTREAM", "OmniRoute a renvoyé une liste de modèles illisible.");
+    }
+    return extractModelList(payload);
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (timedOut) throw new ApiError(504, "TIMEOUT");
+    if (signal?.aborted) {
+      throw new ApiError(499, "UPSTREAM", "Requête annulée par le client.");
+    }
+    throw new ApiError(502, "UNREACHABLE", undefined, describeFetchError(error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface UpstreamChatRequest {
   model: string;
   messages: ApiChatMessage[];

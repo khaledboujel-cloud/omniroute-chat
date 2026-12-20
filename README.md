@@ -4,12 +4,13 @@ Chat IA en français, en streaming, propulsé par [OmniRoute](https://github.com
 une passerelle open source (MIT) qui regroupe les offres gratuites de dizaines de fournisseurs d'IA
 derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascule automatique en cas de quota épuisé.
 
-> **État du projet — passe 3** : chat en streaming SSE avec bouton « Arrêter la génération », historique
+> **État du projet — passe 4** : chat en streaming SSE avec bouton « Arrêter la génération », historique
 > des conversations persisté en SQLite (barre latérale rétractable : création, renommage, suppression,
 > recherche, titre généré par l'IA), rendu Markdown complet avec coloration, bouton « Copier » et
-> formules LaTeX, proxy serveur sécurisé. Le sélecteur de modèles, les réglages, les actions sur les
-> messages, l'upload, l'export, le rate limiting et Docker arrivent dans les passes suivantes
-> (voir [PLAN.md](PLAN.md)).
+> formules LaTeX, sélecteur de modèles OmniRoute, réglages du chat (prompt système et presets,
+> température, longueur maximale) et choix du thème clair/sombre/système, proxy serveur sécurisé.
+> Les actions sur les messages, l'upload, l'export, le rate limiting et Docker arrivent dans les
+> passes suivantes (voir [PLAN.md](PLAN.md)).
 
 ## Fonctionnalités disponibles
 
@@ -30,10 +31,21 @@ derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascul
   sombre, y compris sur mobile. Le streaming reste fluide : le rendu ne casse pas sur un Markdown
   incomplet (bloc de code ou formule non fermés) et les blocs déjà terminés ne sont pas re-rendus.
 - 🔐 **Clé API OmniRoute exclusivement côté serveur** : le navigateur n'appelle que nos routes API.
-- 🧭 Modèle `auto` par défaut pour le chat (OmniRoute choisit le fournisseur gratuit le plus pertinent).
+- 🧭 **Sélecteur de modèles** : liste réelle des modèles exposés par OmniRoute (`auto` en tête,
+  variantes `auto/*`, modèles des fournisseurs), chargée à l'ouverture des réglages avec message
+  d'erreur et bouton « Réessayer » si OmniRoute est indisponible. `auto` reste le choix par défaut.
+- 🎛️ **Réglages du chat** (bouton modèle de l'en-tête ou `Ctrl/Cmd+,`) : prompt système libre avec
+  presets (réponse directe, pédagogique, développeur, rédacteur, traducteur), température (0 à 2),
+  longueur maximale de réponse optionnelle (1 à 32 768 tokens), thème clair / sombre / système.
+  Les réglages sont enregistrés dans le navigateur et validés côté serveur à chaque envoi ; le
+  prompt système n'est pas pollué dans l'historique de la conversation.
+- 🌓 **Thème clair, sombre ou système** appliqué avant le premier rendu (pas de flash), y compris
+  pour les blocs de code et les formules LaTeX.
+- ⌨️ **Raccourcis clavier** : `Ctrl/Cmd+,` ouvre les réglages, `Ctrl/Cmd+K` place le focus sur la
+  recherche de l'historique, `Échap` ferme les réglages et le tiroir mobile.
 - ⚠️ Messages d'erreur clairs : OmniRoute injoignable, quota épuisé (429), aucun fournisseur éligible (503)…
 - ⌨️ `Entrée` envoie, `Maj+Entrée` ajoute une ligne ; zone de saisie auto-extensible, auto-scroll intelligent.
-- 📱 Interface responsive, thème clair/sombre selon la préférence système, accessible au clavier.
+- 📱 Interface responsive, accessible au clavier et aux lecteurs d'écran.
 
 ## Prérequis
 
@@ -135,8 +147,12 @@ Autres commandes : `npm run lint` (ESLint), `npm run typecheck` (TypeScript).
 - `src/app/api/chat/route.ts` — envoi d'un message : création de conversation si besoin, persistance du
   message utilisateur, titre IA en parallèle, relais SSE avec accumulation et enregistrement de la
   réponse, événement `title` après `[DONE]`.
+- `src/app/api/models/route.ts` — liste des modèles OmniRoute relayée et normalisée (`auto` en tête).
 - `src/app/api/conversations/…` — liste + recherche (`GET /api/conversations?q=`), détail, renommage
   (`PATCH`) et suppression (`DELETE`).
+- `src/components/SettingsPanel.tsx` + `src/lib/settings.ts` / `use-chat-settings.ts` — réglages du
+  chat (modèle, prompt système, température, max tokens, thème) stockés dans le navigateur ;
+  `Chat.tsx` reste l'unique propriétaire de l'état métier.
 - `src/lib/db/` — schéma Drizzle, ouverture SQLite + migrations automatiques, et toutes les requêtes
   (seule couche qui touche à la base).
 - `src/lib/title.ts` — titre de repli, nettoyage du titre IA, génération via OmniRoute.

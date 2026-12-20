@@ -18,8 +18,27 @@ export interface ApiChatMessage {
 /** Modèle utilisé par défaut : OmniRoute choisit le meilleur fournisseur disponible. */
 export const DEFAULT_MODEL = "auto";
 
+/** Réglages d'inférence par défaut (validés aussi côté serveur). */
+export const DEFAULT_TEMPERATURE = 0.7;
+export const MIN_TEMPERATURE = 0;
+export const MAX_TEMPERATURE = 2;
+export const MAX_TOKENS_LIMIT = 32768;
+export const SYSTEM_PROMPT_MAX_CHARS = 8000;
+
 /** Longueur maximale d'un titre de conversation (renommage manuel et IA). */
 export const TITLE_MAX_LENGTH = 80;
+
+/** Modèle exposé par GET /api/models. */
+export interface ModelInfo {
+  id: string;
+  ownedBy?: string;
+}
+
+/** Réponse de GET /api/models. */
+export interface ModelsResponse {
+  models: ModelInfo[];
+  defaultModel: string;
+}
 
 /** Corps de la requête acceptée par POST /api/chat. */
 export interface ChatRequestBody {
@@ -28,6 +47,12 @@ export interface ChatRequestBody {
   /** Nouveau message de l'utilisateur (l'historique vient de la base). */
   content: string;
   model?: string;
+  /** Prompt système optionnel, préfixé à l'historique pour cet appel. */
+  systemPrompt?: string;
+  /** Entre 0 et 2 ; absent = valeur par défaut du fournisseur. */
+  temperature?: number;
+  /** Entier entre 1 et 32768 ; absent = valeur par défaut du fournisseur. */
+  maxTokens?: number;
 }
 
 /** Conversation telle que renvoyée par l'API (sans ses messages). */

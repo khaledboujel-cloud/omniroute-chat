@@ -4,10 +4,11 @@ Application de chat IA en français, construite avec **Next.js (App Router) + Ty
 OmniRoute sert de backend d'inférence unique (API compatible OpenAI) ; le navigateur ne parle **jamais**
 directement à OmniRoute et ne voit **jamais** la clé API.
 
-> **État actuel — passe 3 terminée** : chat en streaming SSE, historique persisté en SQLite
+> **État actuel — passe 4 terminée** : chat en streaming SSE, historique persisté en SQLite
 > (barre latérale rétractable : création, renommage, suppression, recherche, titre généré par l'IA),
-> rendu Markdown complet (GFM, coloration, bouton « Copier », KaTeX), proxy sécurisé.
-> Voir la feuille de route en §7.
+> rendu Markdown complet (GFM, coloration, bouton « Copier », KaTeX), sélecteur de modèles OmniRoute,
+> réglages du chat (prompt système + presets, température, max tokens), thème clair/sombre/système,
+> raccourcis clavier, proxy sécurisé. Voir la feuille de route en §7.
 
 ## 1. Principes
 
@@ -72,9 +73,20 @@ fraîchement créée même si OmniRoute échoue ensuite.
 
 | Partie | Détail |
 | --- | --- |
-| Requête | `{ conversationId?: string \| null, content: string, model?: string (défaut "auto") }` |
+| Requête | `{ conversationId?: string \| null, content: string, model?: string (défaut "auto"), systemPrompt?: string (≤ 8000 car.), temperature?: number (0–2), maxTokens?: integer (1–32768) }` |
 | Succès | `200`, `X-Conversation-Id`, `Content-Type: text/event-stream` ; chunks OpenAI relayés, `data: [DONE]`, puis éventuel `event: title` / `data: {"title":"..."}` |
 | Erreur | Statut 4xx/5xx + JSON normalisé (et `X-Conversation-Id` si la conversation a été créée) |
+
+Le prompt système éventuel est préfixé à l'historique pour cet appel amont uniquement : il n'est pas
+persisté dans les messages de la conversation. `temperature` et `maxTokens` sont transmis à OmniRoute
+(`max_tokens`) lorsqu'ils sont fournis.
+
+### `GET /api/models` — modèles disponibles
+
+Relaye `GET {OMNIROUTE_BASE_URL}/models` (clé ajoutée côté serveur) et normalise :
+`{ models: [{ id, ownedBy? }], defaultModel: "auto" }`. `auto` est toujours placé en premier, suivi des
+variantes `auto/*`, puis des autres modèles filtrés sur un identifiant sûr et dédoublonnés. Réponse
+`no-store` ; erreurs normalisées (`CONFIG`, `AUTH`, `UNREACHABLE`, `TIMEOUT`, `UPSTREAM`…).
 
 ### `GET /api/conversations?q=…` — historique
 
@@ -182,6 +194,7 @@ omniroute-chat/
 │  │  ├─ page.tsx               # page de chat (serveur) → <Chat />
 │  │  └─ api/
 │  │     ├─ chat/route.ts       # POST : persistance + streaming SSE + titre IA
+│  │     ├─ models/route.ts     # GET : liste des modèles OmniRoute (auto, auto/*, …)
 │  │     └─ conversations/
 │  │        ├─ route.ts         # GET : liste + recherche
 │  │        └─ [id]/route.ts    # GET détail, PATCH renommage, DELETE
@@ -190,10 +203,13 @@ omniroute-chat/
 │  │  ├─ Sidebar.tsx            # présentational : liste, recherche, renommage, suppression
 │  │  ├─ MessageList.tsx        # présentational : accueil, chargement, messages
 │  │  ├─ Markdown.tsx           # rendu Markdown sans état : GFM, KaTeX, coloration, Copier
+│  │  ├─ SettingsPanel.tsx      # présentational : modèle, prompt système, température, thème
 │  │  └─ icons.tsx              # icônes SVG inline
 │  └─ lib/
-│     ├─ api-client.ts          # fetch typé côté navigateur (conversationsApi)
+│     ├─ api-client.ts          # fetch typé côté navigateur (conversationsApi, modelsApi)
 │     ├─ api-error.ts           # ApiError, errorResponse, readJsonBody (serveur)
+│     ├─ settings.ts            # réglages : types, presets, store localStorage, thème
+│     ├─ use-chat-settings.ts   # hook de réglages (useSyncExternalStore)
 │     ├─ markdown-blocks.ts     # découpage AST en blocs mémoïsables (streaming)
 │     ├─ http.ts                # même-origine, en-têtes no-store (serveur)
 │     ├─ validation.ts          # validateurs (titre, identifiant) (serveur)
@@ -232,6 +248,16 @@ omniroute-chat/
   conserve le texte partiel).
 - **Barre latérale** : tiroir sur mobile (`sidebarOpen`, voile, Échap, focus sur la recherche à
   l'ouverture), repli sur bureau persisté dans `localStorage` via `useSyncExternalStore`.
+- **Réglages** : `useChatSettings` lit/écrit `localStorage` via `useSyncExternalStore`
+  (`omniroute-chat:settings`) : modèle, prompt système (presets), température, max tokens, thème.
+  `SettingsPanel.tsx` est présentational (dialogue modal, Échap, piège à tabulation, focus rendu au
+  bouton d'ouverture). La liste des modèles est chargée à la première ouverture via `GET /api/models`
+  (bouton « Réessayer » en cas d'échec) et mise en cache pour la session.
+- **Thème** : le script inline de `layout.tsx` applique `data-theme="light" | "dark"` sur `<html>`
+  avant le premier rendu (pas de flash) ; le hook applique les changements et suit l'OS en mode
+  « Système ».
+- **Raccourcis clavier** : `Ctrl/Cmd+,` ouvre les réglages, `Ctrl/Cmd+K` ouvre la barre latérale si
+  besoin et place le focus sur la recherche ; `Échap` ferme les dialogues et tiroirs.
 
 ## 7. Feuille de route
 
@@ -244,8 +270,9 @@ omniroute-chat/
 - **Passe 3 — Rendu riche ✅** : Markdown GFM + coloration highlight.js + bouton « Copier » par
   bloc, tableaux, listes, citations, liens sûrs, LaTeX en ligne et en bloc via KaTeX, blocs
   mémoïsés pour un streaming fluide.
-- **Passe 4 — Modèles & personnalisation** : `GET /api/models` + sélecteur (`auto`, `auto/*`),
-  prompt système + presets, température / max tokens, thème clair/sombre/système, raccourcis clavier.
+- **Passe 4 — Modèles & personnalisation ✅** : `GET /api/models` + sélecteur (`auto`, `auto/*`),
+  prompt système + presets, température / max tokens transmis à OmniRoute, thème clair/sombre/système
+  sans flash, raccourcis clavier (réglages, recherche).
 - **Passe 5 — Actions, fichiers & sécurité** : régénérer / modifier / copier, bouton « Réessayer »,
   upload texte/code et images (vision), export Markdown / JSON, rate limiting des routes API.
 - **Passe 6 — Industrialisation** : Dockerfile, `docker-compose.yml` (site + OmniRoute + volume pour
@@ -262,6 +289,9 @@ omniroute-chat/
 - **Parseur SSE maison** (~100 lignes) : événements typés (`message` / `title`), partagé entre le
   serveur (accumulation) et le client (affichage), sans SDK.
 - **Polices système** : aucun téléchargement externe au build.
+- **Réglages locaux** : préférences dans `localStorage` via une petite source externe
+  `useSyncExternalStore` (pas de setState dans les effets, synchronisation entre onglets par
+  l'événement `storage`), validées de nouveau côté serveur à chaque `POST /api/chat`.
 - **Rendu Markdown** : `react-markdown` (React pur, sans `dangerouslySetInnerHTML`), `remark-gfm`,
   `remark-math` + `rehype-katex` (CSS KaTeX importé localement), `rehype-highlight` avec seulement
   ~27 langages enregistrés à la demande et `detect: false` pour éviter l'auto-détection coûteuse.
