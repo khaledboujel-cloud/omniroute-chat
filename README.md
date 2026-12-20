@@ -4,15 +4,27 @@ Chat IA en français, en streaming, propulsé par [OmniRoute](https://github.com
 une passerelle open source (MIT) qui regroupe les offres gratuites de dizaines de fournisseurs d'IA
 derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascule automatique en cas de quota épuisé.
 
-> **État du projet — passe 1 (MVP)** : chat en streaming SSE avec bouton « Arrêter la génération »,
-> proxy serveur sécurisé vers OmniRoute, gestion d'erreurs de base. L'historique, le rendu Markdown,
-> les réglages, l'upload, l'export et Docker arrivent dans les passes suivantes (voir [PLAN.md](PLAN.md)).
+> **État du projet — passe 2** : chat en streaming SSE avec bouton « Arrêter la génération », historique
+> des conversations persisté en SQLite (barre latérale rétractable : création, renommage, suppression,
+> recherche, titre généré par l'IA), proxy serveur sécurisé. Le rendu Markdown/LaTeX, le sélecteur de
+> modèles, les réglages, les actions sur les messages, l'upload, l'export, le rate limiting et Docker
+> arrivent dans les passes suivantes (voir [PLAN.md](PLAN.md)).
 
 ## Fonctionnalités disponibles
 
-- 💬 Chat en streaming : les tokens s'affichent en temps réel, bouton **« Arrêter la génération »**.
-- 🔐 Clé API OmniRoute **exclusivement côté serveur** : le navigateur n'appelle que `/api/chat`.
-- 🧭 Modèle `auto` par défaut (OmniRoute choisit le fournisseur gratuit le plus pertinent).
+- 💬 **Chat en streaming** : les tokens s'affichent en temps réel, bouton **« Arrêter la génération »**.
+  Le texte déjà reçu est conservé même si l'on arrête en cours de route.
+- 🗂️ **Historique des conversations** (SQLite) :
+  - barre latérale rétractable sur ordinateur, tiroir sur mobile ;
+  - **Nouvelle conversation** (elle est créée à l'envoi du premier message) ;
+  - **renommage** en place (validation : 1 à 80 caractères) et **suppression** avec confirmation ;
+  - **recherche** instantanée sur les titres et le contenu des messages ;
+  - **titre généré automatiquement par l'IA** à partir du premier message, avec repli immédiat
+    (titre dérivé du message) si OmniRoute est indisponible ou trop lent — la génération du titre ne
+    bloque jamais l'affichage de la réponse ;
+  - la conversation ouverte est conservée dans l'URL (`?c=<id>`) : un rechargement la restaure.
+- 🔐 **Clé API OmniRoute exclusivement côté serveur** : le navigateur n'appelle que nos routes API.
+- 🧭 Modèle `auto` par défaut pour le chat (OmniRoute choisit le fournisseur gratuit le plus pertinent).
 - ⚠️ Messages d'erreur clairs : OmniRoute injoignable, quota épuisé (429), aucun fournisseur éligible (503)…
 - ⌨️ `Entrée` envoie, `Maj+Entrée` ajoute une ligne ; zone de saisie auto-extensible, auto-scroll intelligent.
 - 📱 Interface responsive, thème clair/sombre selon la préférence système, accessible au clavier.
@@ -59,10 +71,11 @@ cp .env.example .env.local
 | --- | --- | --- |
 | `OMNIROUTE_BASE_URL` | URL de base de l'API OmniRoute, terminée par `/v1` | `http://localhost:20128/v1` |
 | `OMNIROUTE_API_KEY` | Clé API créée dans le dashboard OmniRoute | `votre_cle_secrete` |
+| `DATABASE_PATH` *(optionnel)* | Fichier SQLite de l'historique | `./data/chat.db` (défaut) |
 
-> ⚠️ Ces variables ne doivent **jamais** être préfixées par `NEXT_PUBLIC_` : elles ne sont lues que
-> par la route serveur `POST /api/chat`, qui ajoute l'en-tête `Authorization` et relaie le flux SSE.
-> `.env.local` est ignoré par Git.
+> ⚠️ Les variables OmniRoute ne doivent **jamais** être préfixées par `NEXT_PUBLIC_` : elles ne sont
+> lues que côté serveur, qui ajoute l'en-tête `Authorization` et relaie le flux SSE. `.env.local` est
+> ignoré par Git.
 
 ## 4. Lancer le site
 
@@ -80,7 +93,24 @@ npm run build
 npm start
 ```
 
-Autres commandes : `npm run lint` (ESLint) et `npm run typecheck` (TypeScript).
+Autres commandes : `npm run lint` (ESLint), `npm run typecheck` (TypeScript).
+
+## 5. Historique et base de données
+
+- **Aucune étape manuelle** : au premier lancement, l'application crée `data/chat.db` (dossier `data/`
+  ignoré par Git), active le mode WAL et applique les migrations SQL versionnées de `drizzle/`.
+- **Migrations** : elles sont générées avec Drizzle Kit et commitées dans `drizzle/`.
+  ```bash
+  npm run db:generate   # après modification de src/lib/db/schema.ts → nouveau fichier SQL dans drizzle/
+  npm run db:migrate    # (optionnel) applique les migrations à la base locale sans démarrer le site
+  ```
+- **Repartir de zéro** : arrêtez le site puis supprimez `data/chat.db` (et `data/chat.db-wal`,
+  `data/chat.db-shm`). La base sera recréée au démarrage suivant.
+- **Titres** : le titre de repli est enregistré immédiatement, puis remplacé par le titre IA (modèle
+  `auto/fast`, timeout 8 s) sauf si vous l'avez renommé entre-temps. Un échec de génération est
+  journalisé côté serveur (`[title] … repli sur le titre dérivé`) sans jamais interrompre le chat.
+- **Arrêt en cours de génération** : le texte déjà reçu est enregistré comme message assistant. Les
+  réponses vides ne sont jamais enregistrées.
 
 ## Dépannage
 
@@ -91,17 +121,26 @@ Autres commandes : `npm run lint` (ESLint) et `npm run typecheck` (TypeScript).
 | « Quota épuisé chez les fournisseurs (429)… » | Toutes les offres gratuites connectées ont atteint leur quota | Réessayez plus tard ou connectez un autre fournisseur dans OmniRoute. |
 | « Aucun fournisseur éligible… (503) » | Aucun fournisseur connecté / tous en échec | Vérifiez les fournisseurs connectés dans le dashboard OmniRoute. |
 | « Le serveur n'est pas configuré… » | `OMNIROUTE_API_KEY` manquante | Renseignez `.env.local` puis redémarrez le serveur. |
+| Le titre reste celui dérivé du premier message | Génération IA du titre en échec ou lente | Consultez les logs du serveur (`[title] …`) ; le chat reste fonctionnel. |
+| Erreur au démarrage liée à `better-sqlite3` | Module natif non chargé | Supprimez `node_modules` et relancez `npm install` (des binaires précompilés sont fournis pour Node 20/22/24). |
 
 ## Architecture (résumé)
 
-- `src/app/api/chat/route.ts` — route serveur : validation, appel à OmniRoute en `stream: true`, relais SSE,
-  propagation de l'annulation, erreurs JSON normalisées.
-- `src/lib/omniroute.ts` — lecture de la configuration secrète, appel amont et traduction des erreurs (401/403, 429, 503, réseau…).
-- `src/lib/sse.ts` — parseur SSE incrémental et extraction des deltas OpenAI côté client.
-- `src/components/Chat.tsx` — état de la conversation, streaming, bouton « Arrêter la génération », auto-scroll, accessibilité.
-- `PLAN.md` — architecture détaillée, contrat d'API et feuille de route des passes suivantes.
+- `src/app/api/chat/route.ts` — envoi d'un message : création de conversation si besoin, persistance du
+  message utilisateur, titre IA en parallèle, relais SSE avec accumulation et enregistrement de la
+  réponse, événement `title` après `[DONE]`.
+- `src/app/api/conversations/…` — liste + recherche (`GET /api/conversations?q=`), détail, renommage
+  (`PATCH`) et suppression (`DELETE`).
+- `src/lib/db/` — schéma Drizzle, ouverture SQLite + migrations automatiques, et toutes les requêtes
+  (seule couche qui touche à la base).
+- `src/lib/title.ts` — titre de repli, nettoyage du titre IA, génération via OmniRoute.
+- `src/lib/omniroute.ts` — configuration secrète, appel amont et traduction des erreurs (401/403, 429, 503, réseau…).
+- `src/lib/sse.ts` — parseur SSE incrémental (événements `message` / `title`) et extraction des deltas.
+- `src/components/Chat.tsx` — unique conteneur stateful ; `Sidebar.tsx` et `MessageList.tsx` sont présentational.
+- `PLAN.md` — architecture détaillée, schéma de base, contrat d'API et feuille de route.
 
 ## Déploiement
 
-À venir (passe 6) : `Dockerfile` et `docker-compose.yml` pour héberger le site **et** OmniRoute ensemble,
-puisqu'OmniRoute doit être joignable par le serveur Next.js pour que le site fonctionne en ligne.
+À venir (dernière passe) : `Dockerfile` et `docker-compose.yml` pour héberger le site **et** OmniRoute
+ensemble (avec un volume pour `data/chat.db`), puisqu'OmniRoute doit être joignable par le serveur
+Next.js pour que le site fonctionne en ligne.

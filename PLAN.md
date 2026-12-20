@@ -4,74 +4,175 @@ Application de chat IA en français, construite avec **Next.js (App Router) + Ty
 OmniRoute sert de backend d'inférence unique (API compatible OpenAI) ; le navigateur ne parle **jamais**
 directement à OmniRoute et ne voit **jamais** la clé API.
 
+> **État actuel — passe 2 terminée** : chat en streaming SSE, historique persisté en SQLite
+> (barre latérale rétractable : création, renommage, suppression, recherche, titre généré par l'IA),
+> proxy sécurisé. Voir la feuille de route en §7.
+
 ## 1. Principes
 
 1. **La clé reste côté serveur.** `OMNIROUTE_BASE_URL` et `OMNIROUTE_API_KEY` vivent dans `.env.local`
-   (non versionné) et ne sont lues que par les routes API (`src/lib/omniroute.ts`, importé uniquement
-   côté serveur). Aucune variable `NEXT_PUBLIC_*`, aucun secret dans le bundle client ou les logs.
-2. **Un seul proxy applicatif.** Le client appelle `POST /api/chat` ; la route serveur construit la requête
-   OpenAI, ajoute `Authorization: Bearer <clé>` et relaie le flux SSE d'OmniRoute tel quel.
-3. **Le streaming de bout en bout.** OmniRoute → route Next.js → `ReadableStream` → `fetch` navigateur →
-   parseur SSE → état React. L'annulation (bouton « Arrêter la génération ») se propage : `AbortController`
-   client → requête annulée → `request.signal` serveur → `AbortController` amont → lecture OmniRoute annulée.
-4. **Erreurs normalisées.** La route renvoie toujours du JSON `{ error: { code, message, detail? } }`
-   avec un statut HTTP explicite (401/403, 429, 502, 503, 504…), jamais de page HTML ni de détail interne.
-5. **Validation stricte des entrées.** Seuls `model`, `messages`, `temperature`, `max_tokens` sont acceptés
-   et revalidés côté serveur ; rien du corps client n'est recopié aveuglément vers OmniRoute.
-6. **Socle extensible.** Les passes suivantes (historique SQLite, Markdown, réglages, upload, export)
-   s'ajoutent sans remettre en cause le proxy ni le contrat SSE.
+   (non versionné) et ne sont lues que par le code serveur (`src/lib/omniroute.ts`). Aucune variable
+   `NEXT_PUBLIC_*`, aucun secret dans le bundle client ou les logs.
+2. **Une seule source de vérité : le serveur.** Les conversations et les messages vivent en SQLite ;
+   toutes les lectures/écritures passent par `src/lib/db/conversations.ts` et les routes API. Le client
+   ne conserve aucun historique parallèle (ni `localStorage`, ni IndexedDB) : il recharge depuis l'API
+   au changement de conversation et au rechargement de la page (`?c=<id>` dans l'URL).
+3. **Propriété de l'état côté client.**
+   - `Chat.tsx` est l'unique conteneur stateful : liste + recherche, conversation active, messages
+     affichés, génération en cours, état de la barre latérale.
+   - `Sidebar.tsx` et `MessageList.tsx` sont présentational : props entrantes, callbacks sortants ;
+     seul l'état d'interface strictement local (titre en cours d'édition, confirmation de suppression,
+     focus) reste chez eux.
+   - `src/lib/api-client.ts` centralise les appels HTTP et la lecture des erreurs normalisées.
+4. **Le streaming de bout en bout, persisté au passage.** Le serveur relaie le flux SSE d'OmniRoute tout
+   en accumulant `choices[0].delta.content`. À la fin du flux (**ou à l'arrêt demandé par l'utilisateur**),
+   le texte accumulé est enregistré. Un message assistant vide n'est jamais persisté.
+5. **Le titre IA n'est jamais bloquant.** Dès la création de la conversation, un titre de repli dérivé
+   du premier message est enregistré. La génération IA part en parallèle du streaming ; son résultat
+   remplace le titre (compare-and-set) et est poussé au client par un événement SSE `title` émis
+   **après** `[DONE]`. En cas d'échec, le titre de repli reste en base.
+6. **Erreurs normalisées.** Toutes les routes renvoient `{ "error": { "code", "message", "detail"? } }`
+   avec un statut HTTP explicite, jamais de page HTML ni de détail interne.
+7. **Validation stricte des entrées.** Chaque route revalide son corps et ses paramètres ; rien du
+   corps client n'est recopié aveuglément vers OmniRoute ou la base.
 
-## 2. Flux d'une requête de chat
+## 2. Flux d'un message
 
 ```
 Navigateur (Chat.tsx)
-  │  POST /api/chat  { model: "auto", messages: [...] }
+  │  POST /api/chat  { conversationId: null | "<uuid>", content: "..." }
   ▼
 Route serveur (src/app/api/chat/route.ts)
-  │  1. même-origine + validation du corps
-  │  2. clé lue depuis process.env (src/lib/omniroute.ts)
-  │  3. POST {OMNIROUTE_BASE_URL}/chat/completions  { model, messages, stream: true, ... }
+  │  1. même-origine + validation
+  │  2. configuration OmniRoute lue depuis process.env
+  │  3. conversation créée si besoin (titre de repli) + message utilisateur enregistré
+  │  4. génération IA du titre lancée EN PARALLÈLE (promesse indépendante du client)
+  │  5. historique complet relu en base → POST {OMNIROUTE_BASE_URL}/chat/completions (stream: true)
   ▼
 OmniRoute (localhost:20128/v1) ──► fournisseur gratuit (routage + fallback automatiques)
-  │  réponse SSE OpenAI :  data: {"choices":[{"delta":{"content":"..."}}]}
+  │  SSE OpenAI : data: {"choices":[{"delta":{"content":"..."}}]} … data: [DONE]
   ▼
-Route Next.js  ──►  Response text/event-stream (relais du flux, annulation propagée)
-  │
+Route Next.js
+  │  • relaie chaque octet SSE au client
+  │  • accumule le texte ; à la fin / à l'annulation : INSERT message assistant (si non vide)
+  │  • après [DONE] : attend le titre (borné à 8 s) puis émet `event: title` et ferme le flux
   ▼
-Navigateur : SseParser → extraction de delta.content → rendu token par token
+Navigateur : SseParser → deltas affichés token par token ; [DONE] libère la saisie ;
+             l'événement `title` met à jour la barre latérale et l'en-tête.
 ```
 
-### Contrat de `POST /api/chat`
+En-tête `X-Conversation-Id` : présent sur toutes les réponses de `/api/chat` dès que la conversation
+existe (succès **et** erreurs 429/502/503…), pour que le client adopte l'identifiant d'une conversation
+fraîchement créée même si OmniRoute échoue ensuite.
+
+## 3. API
+
+### `POST /api/chat` — envoyer un message (réponse SSE)
 
 | Partie | Détail |
 | --- | --- |
-| Requête | `{ model?: string (défaut "auto"), messages: {role: "system"\|"user"\|"assistant", content: string}[], temperature?: number (0–2), max_tokens?: number }` |
-| Succès | `200`, `Content-Type: text/event-stream`, événements SSE OpenAI relayés (`data: {...}`, `data: [DONE]`) |
-| Erreur | Statut 4xx/5xx + `{ "error": { "code": "...", "message": "message clair en français", "detail"?: "..." } }` |
+| Requête | `{ conversationId?: string \| null, content: string, model?: string (défaut "auto") }` |
+| Succès | `200`, `X-Conversation-Id`, `Content-Type: text/event-stream` ; chunks OpenAI relayés, `data: [DONE]`, puis éventuel `event: title` / `data: {"title":"..."}` |
+| Erreur | Statut 4xx/5xx + JSON normalisé (et `X-Conversation-Id` si la conversation a été créée) |
 
-| Code erreur | Statut | Cas |
+### `GET /api/conversations?q=…` — historique
+
+Liste `{ conversations: [{ id, title, createdAt, updatedAt }] }`, triée par activité décroissante.
+`q` filtre (insensible à la casse ASCII) sur le **titre** ou le **contenu des messages** ; les jokers
+SQL `%` et `_` sont échappés.
+
+### `/api/conversations/[id]`
+
+| Méthode | Effet |
+| --- | --- |
+| `GET` | `{ conversation, messages: [{ id, role, content, createdAt }] }` (ordre chronologique) |
+| `PATCH` | `{ title }` → normalise (espaces réduits, 1–80 caractères), retourne `{ conversation }` ; ne modifie pas `updatedAt` |
+| `DELETE` | Supprime la conversation et ses messages (cascade) → `204` |
+
+Toutes les mutations (`POST /api/chat`, `PATCH`, `DELETE`) refusent une origine étrangère (403).
+
+### Codes d'erreur
+
+| Code | Statut | Cas |
 | --- | --- | --- |
-| `INVALID_REQUEST` | 400 | Corps JSON invalide, messages vides ou rôle inconnu |
-| `AUTH` | 401 | Clé OmniRoute absente ou refusée (401/403 amont) |
+| `INVALID_REQUEST` | 400 | JSON invalide, contenu vide, titre vide ou > 80 caractères, id invalide |
+| `AUTH` | 401 | Clé OmniRoute refusée (401/403 amont) |
 | `FORBIDDEN_ORIGIN` | 403 | Requête navigateur d'une autre origine |
+| `NOT_FOUND` | 404 | Conversation inexistante ou supprimée |
 | `RATE_LIMIT` | 429 | Quota épuisé chez les fournisseurs (429 amont) |
 | `CONFIG` | 500 | `OMNIROUTE_API_KEY` manquante côté serveur |
+| `INTERNAL` | 500 | Erreur inattendue (jamais détaillée au client) |
 | `UNREACHABLE` | 502 | OmniRoute injoignable (non démarré, mauvaise URL…) |
 | `NO_PROVIDER` | 503 | Aucun fournisseur éligible (503 amont) |
 | `TIMEOUT` | 504 | OmniRoute n'a pas répondu à temps |
 | `UPSTREAM` | 5xx/amont | Autre erreur renvoyée par OmniRoute |
 
-## 3. Structure des dossiers
+## 4. Persistance
+
+### Choix : Drizzle ORM + better-sqlite3 (plutôt que Prisma)
+
+- **Installation propre ici** : `better-sqlite3` expose des binaires précompilés qui fonctionnent
+  directement avec Node 24 sur Windows (`npm install` sans outillage de compilation), et `drizzle-orm`
+  est du TypeScript pur. Prisma (v8 encore en release candidate au moment du choix) nécessite un
+  moteur binaire supplémentaire et une étape `prisma generate`.
+- **Synchrone et simple** : l'API synchrone de better-sqlite3 s'intègre bien aux route handlers (pas de
+  pool de connexions à gérer pour une base locale mono-processus).
+- **Migrations SQL versionnées** : `drizzle-kit generate` produit des fichiers SQL lisibles dans
+  `drizzle/` (`0000_init_conversations.sql` + journal), commités avec le code.
+- **Création automatique au premier lancement** : `src/lib/db/index.ts` crée le dossier parent, ouvre
+  la base (`DATABASE_PATH`, défaut `./data/chat.db`), active WAL + clés étrangères, puis applique les
+  migrations avec `migrate()` (idempotent). Aucune commande manuelle n'est nécessaire.
+
+### Schéma
+
+```
+conversations
+  id          TEXT PRIMARY KEY            (UUID v4)
+  title       TEXT NOT NULL               (repli immédiat, puis titre IA ou renommage)
+  created_at  INTEGER NOT NULL            (ms Unix)
+  updated_at  INTEGER NOT NULL            (ms Unix ; sert au tri par activité)
+
+messages
+  id               INTEGER PRIMARY KEY AUTOINCREMENT  (ordre chronologique garanti)
+  conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE
+  role             TEXT NOT NULL                       ('user' | 'assistant')
+  content          TEXT NOT NULL
+  created_at       INTEGER NOT NULL
+  INDEX (conversation_id, id)
+```
+
+### Cycle de vie du titre
+
+1. Création : `title = deriveFallbackTitle(premierMessage)` (première ligne, ~48 caractères, coupée
+   sur un mot, suffixe `…`).
+2. En parallèle : `requestAiTitle()` appelle OmniRoute (`model: "auto/fast"`, `stream: false`,
+   `max_tokens: 32`, timeout 8 s) avec un prompt français imposant 3–7 mots / 60 caractères.
+3. `sanitizeGeneratedTitle()` retire guillemets, markdown, préfixes (« Titre : »), ponctuation finale.
+4. `compareAndSetTitle(id, titreRepli, titreIA)` : le titre n'est remplacé que s'il vaut encore le
+   repli (un renommage manuel entre-temps n'est jamais écrasé).
+5. Le titre effectif est émis au client via `event: title` après `[DONE]` ; en cas d'échec (OmniRoute
+   indisponible, 429, réponse vide…), le repli reste affiché.
+
+### Règles de persistance
+
+- Le message utilisateur est enregistré **avant** l'appel amont : si OmniRoute échoue (429, 503, hors
+  ligne), la conversation et sa question restent dans l'historique, sans réponse assistant.
+- Le message assistant est enregistré à la fin du flux, à l'arrêt par l'utilisateur (texte partiel) ou
+  en cas d'erreur en cours de flux (texte partiel) — **uniquement s'il est non vide**.
+- Les réponses assistant vides (arrêt avant tout token, réponse vide) ne sont jamais insérées.
+
+## 5. Structure des dossiers
 
 ```
 omniroute-chat/
 ├─ PLAN.md                      # ce document
-├─ README.md                    # installation, OmniRoute, lancement, déploiement
+├─ README.md                    # installation, OmniRoute, lancement, dépannage
 ├─ .env.example                 # variables attendues (copier en .env.local)
 ├─ .env.local                   # secrets locaux (ignoré par Git)
-├─ docker-compose.yml           # (passé déploiement) site + OmniRoute
-├─ Dockerfile                   # (passé déploiement) image du site
-├─ next.config.ts
+├─ drizzle.config.ts            # configuration drizzle-kit
+├─ drizzle/                     # migrations SQL versionnées + journal
+├─ data/chat.db                 # base locale créée automatiquement (ignorée par Git)
+├─ next.config.ts               # cacheComponents, serverExternalPackages: better-sqlite3
 ├─ package.json
 ├─ src/
 │  ├─ app/
@@ -79,43 +180,76 @@ omniroute-chat/
 │  │  ├─ globals.css            # Tailwind v4 + jetons de thème clair/sombre
 │  │  ├─ page.tsx               # page de chat (serveur) → <Chat />
 │  │  └─ api/
-│  │     ├─ chat/route.ts       # proxy SSE sécurisé vers OmniRoute ✅ MVP
-│  │     ├─ models/route.ts     # (passé 2) liste /v1/models relayée
-│  │     └─ conversations/…     # (passé 2) CRUD historique SQLite
+│  │     ├─ chat/route.ts       # POST : persistance + streaming SSE + titre IA
+│  │     └─ conversations/
+│  │        ├─ route.ts         # GET : liste + recherche
+│  │        └─ [id]/route.ts    # GET détail, PATCH renommage, DELETE
 │  ├─ components/
-│  │  ├─ Chat.tsx               # état du chat, streaming, bouton Arrêter ✅ MVP
-│  │  └─ icons.tsx              # icônes SVG inline ✅ MVP
-│  │  # (passes suivantes) Sidebar.tsx, MessageList.tsx, Markdown.tsx,
-│  │  # ModelPicker.tsx, SettingsDialog.tsx, Composer.tsx…
+│  │  ├─ Chat.tsx               # conteneur stateful (historique, envoi, SSE, sidebar)
+│  │  ├─ Sidebar.tsx            # présentational : liste, recherche, renommage, suppression
+│  │  ├─ MessageList.tsx        # présentational : accueil, chargement, messages
+│  │  └─ icons.tsx              # icônes SVG inline
 │  └─ lib/
-│     ├─ omniroute.ts           # config serveur + mapping d'erreurs amont ✅ MVP
-│     ├─ types.ts               # types partagés ✅ MVP
-│     ├─ sse.ts                 # parseur SSE + extraction des deltas ✅ MVP
-│     ├─ rate-limit.ts          # (passé 2) limitation simple par IP
-│     ├─ db.ts / schema.ts      # (passé 2) Drizzle + SQLite
-│     └─ export.ts              # (passé 5) export Markdown / JSON
+│     ├─ api-client.ts          # fetch typé côté navigateur (conversationsApi)
+│     ├─ api-error.ts           # ApiError, errorResponse, readJsonBody (serveur)
+│     ├─ http.ts                # même-origine, en-têtes no-store (serveur)
+│     ├─ validation.ts          # validateurs (titre, identifiant) (serveur)
+│     ├─ omniroute.ts           # config secrète, appel amont streamé, mapping d'erreurs (serveur)
+│     ├─ title.ts               # repli, nettoyage, génération IA du titre (serveur)
+│     ├─ sse.ts                 # parseur SSE (événements typés) + extraction des deltas
+│     ├─ types.ts               # types partagés (API + UI)
+│     └─ db/
+│        ├─ index.ts            # ouverture SQLite, pragmas, migrations auto (serveur)
+│        ├─ schema.ts           # tables Drizzle
+│        └─ conversations.ts    # toutes les requêtes conversations/messages
 └─ public/
 ```
 
-## 4. Feuille de route (passes)
+## 6. Client : propriété de l'état
 
-- **Passe 1 — MVP (cette passe)** : squelette Next.js + Tailwind, `PLAN.md`, `.env.example`, README minimal,
-  proxy `POST /api/chat` en streaming SSE avec clé uniquement serveur, page de chat affichant les tokens
-  en temps réel, bouton « Arrêter la génération », gestion d'erreurs de base, `npm run build` + démarrage réel vérifiés.
-- **Passe 2 — Historique & modèles** : SQLite (Drizzle), conversations (création, renommage, suppression,
-  recherche), titre généré par l'IA, `GET /api/models` + sélecteur (`auto`, `auto/*`), rate limiting,
-  régénérer / modifier / copier, bouton « Réessayer ».
+- **Conversations** : `useState` dans `Chat.tsx`, toujours remplies par `GET /api/conversations`
+  (anti-rebond 220 ms sur la recherche, annulation des requêtes obsolètes). Mises à jour optimistes
+  uniquement avec la réponse du serveur (renommage → `{ conversation }`, suppression → retrait local
+  puis resynchronisation, événement `title` → titre exact venu du serveur).
+- **Conversation active** : `activeId` + `activeIdRef` (valeur synchrone pour les callbacks) ; reflétée
+  dans l'URL via `?c=<id>` (`history.replaceState`) et restaurée au montage. Un chargement obsolète
+  est ignoré grâce à un numéro de séquence.
+- **Messages affichés** : remplacés par la réponse de `GET /api/conversations/[id]` à l'ouverture ;
+  pendant l'envoi, seuls le message optimiste et le placeholder assistant sont ajoutés localement.
+  Le serveur enregistre la réponse au fil de l'eau : un rechargement ou un changement de conversation
+  ne perd rien.
+- **Génération en cours** : `abortRef`, `streamingRef` (verrou synchrone), `isStreaming`. À `[DONE]`,
+  la saisie est libérée immédiatement ; le flux reste ouvert en arrière-plan le temps de l'événement
+  `title`. Changer de conversation ou en créer une nouvelle annule la génération en cours (le serveur
+  conserve le texte partiel).
+- **Barre latérale** : tiroir sur mobile (`sidebarOpen`, voile, Échap, focus sur la recherche à
+  l'ouverture), repli sur bureau persisté dans `localStorage` via `useSyncExternalStore`.
+
+## 7. Feuille de route
+
+- **Passe 1 — MVP ✅** : squelette Next.js + Tailwind, proxy `POST /api/chat` SSE, chat en streaming,
+  bouton « Arrêter la génération », erreurs de base.
+- **Passe 2 — Persistance & historique ✅** : SQLite (Drizzle + better-sqlite3) avec migrations
+  versionnées et création automatique, barre latérale rétractable (création, renommage, suppression,
+  recherche titre + contenu), titre généré par l'IA avec repli, conservation des réponses partielles,
+  restauration de la conversation active au rechargement.
 - **Passe 3 — Rendu riche** : Markdown + coloration syntaxique + bouton « Copier » par bloc, tableaux,
-  listes, KaTeX, message d'accueil et états de chargement soignés.
-- **Passe 4 — Personnalisation** : prompt système + presets, température / max tokens, thème clair/sombre/système,
-  raccourcis clavier complets, accessibilité, responsive peaufiné.
-- **Passe 5 — Fichiers & export** : upload texte/code et images (vision), export Markdown / JSON.
-- **Passe 6 — Industrialisation** : Dockerfile, `docker-compose.yml` (site + OmniRoute), README complet,
-  tests, commits atomiques.
+  listes, KaTeX, états de chargement peaufinés.
+- **Passe 4 — Modèles & personnalisation** : `GET /api/models` + sélecteur (`auto`, `auto/*`),
+  prompt système + presets, température / max tokens, thème clair/sombre/système, raccourcis clavier.
+- **Passe 5 — Actions, fichiers & sécurité** : régénérer / modifier / copier, bouton « Réessayer »,
+  upload texte/code et images (vision), export Markdown / JSON, rate limiting des routes API.
+- **Passe 6 — Industrialisation** : Dockerfile, `docker-compose.yml` (site + OmniRoute + volume pour
+  la base), README complet, tests automatisés, commits atomiques.
 
-## 5. Choix techniques
+## 8. Choix techniques
 
-- **Next.js 16 (App Router)** : route handlers Web standard (`Request`/`Response`), runtime Node.js pour le proxy.
-- **Tailwind CSS v4** : jetons de thème via variables CSS (`@theme inline`), prêt pour un sélecteur clair/sombre.
-- **Parseur SSE maison** (~60 lignes) : aucun SDK côté client, contrôle total de l'annulation et des erreurs.
-- **SQLite + Drizzle** (passe 2) : fichier local `data/chat.db`, zéro service externe à héberger.
+- **Next.js 16 (App Router)** : route handlers Web standard ; `cacheComponents` impose de ne pas
+  exporter `runtime`/`dynamic` dans les routes ; `unstable_rethrow` laisse Next gérer ses erreurs
+  internes de prérendu.
+- **better-sqlite3 externalisé** (`serverExternalPackages`) : module natif chargé par Node à l'exécution.
+- **Tailwind CSS v4** : jetons de thème via variables CSS (`@theme inline`), prêt pour un sélecteur
+  clair/sombre.
+- **Parseur SSE maison** (~100 lignes) : événements typés (`message` / `title`), partagé entre le
+  serveur (accumulation) et le client (affichage), sans SDK.
+- **Polices système** : aucun téléchargement externe au build.
