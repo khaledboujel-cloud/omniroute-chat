@@ -4,11 +4,12 @@ Chat IA en français, en streaming, propulsé par [OmniRoute](https://github.com
 une passerelle open source (MIT) qui regroupe les offres gratuites de dizaines de fournisseurs d'IA
 derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascule automatique en cas de quota épuisé.
 
-> **État du projet — passe 2** : chat en streaming SSE avec bouton « Arrêter la génération », historique
+> **État du projet — passe 3** : chat en streaming SSE avec bouton « Arrêter la génération », historique
 > des conversations persisté en SQLite (barre latérale rétractable : création, renommage, suppression,
-> recherche, titre généré par l'IA), proxy serveur sécurisé. Le rendu Markdown/LaTeX, le sélecteur de
-> modèles, les réglages, les actions sur les messages, l'upload, l'export, le rate limiting et Docker
-> arrivent dans les passes suivantes (voir [PLAN.md](PLAN.md)).
+> recherche, titre généré par l'IA), rendu Markdown complet avec coloration, bouton « Copier » et
+> formules LaTeX, proxy serveur sécurisé. Le sélecteur de modèles, les réglages, les actions sur les
+> messages, l'upload, l'export, le rate limiting et Docker arrivent dans les passes suivantes
+> (voir [PLAN.md](PLAN.md)).
 
 ## Fonctionnalités disponibles
 
@@ -23,6 +24,11 @@ derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascul
     (titre dérivé du message) si OmniRoute est indisponible ou trop lent — la génération du titre ne
     bloque jamais l'affichage de la réponse ;
   - la conversation ouverte est conservée dans l'URL (`?c=<id>`) : un rechargement la restaure.
+- 📝 **Rendu Markdown complet** des réponses : titres, listes, tableaux, citations, liens sûrs,
+  blocs de code colorés (langage affiché + bouton **Copier** avec confirmation accessible), et
+  mathématiques LaTeX en ligne (`$…$`) et en bloc (`$$…$$`) via KaTeX — lisible en thème clair comme
+  sombre, y compris sur mobile. Le streaming reste fluide : le rendu ne casse pas sur un Markdown
+  incomplet (bloc de code ou formule non fermés) et les blocs déjà terminés ne sont pas re-rendus.
 - 🔐 **Clé API OmniRoute exclusivement côté serveur** : le navigateur n'appelle que nos routes API.
 - 🧭 Modèle `auto` par défaut pour le chat (OmniRoute choisit le fournisseur gratuit le plus pertinent).
 - ⚠️ Messages d'erreur clairs : OmniRoute injoignable, quota épuisé (429), aucun fournisseur éligible (503)…

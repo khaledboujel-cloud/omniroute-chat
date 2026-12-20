@@ -4,8 +4,9 @@
  * MessageList — affichage seul de la conversation (composant présentational).
  * Aucun état métier : tout vient de Chat.tsx (messages, chargement, envoi).
  */
-import type { RefObject } from "react";
+import { memo, useDeferredValue, type RefObject } from "react";
 import type { UiMessage } from "@/lib/types";
+import { Markdown } from "./Markdown";
 import { AlertIcon, RouteIcon, SpinnerIcon, StopIcon } from "./icons";
 
 /** Suggestions affichées sur l'écran d'accueil (envoyées au clic). */
@@ -94,7 +95,13 @@ function Welcome({ onPick }: { onPick: (prompt: string) => void }) {
 /* Message                                                                    */
 /* -------------------------------------------------------------------------- */
 
-function MessageItem({ message }: { message: UiMessage }) {
+const MessageItem = memo(function MessageItem({ message }: { message: UiMessage }) {
+  // Rendu du Markdown différé pendant le streaming : le flux arrive plus vite
+  // que le navigateur ne peut re-analyser un long message, et cette valeur
+  // « en retard » garde la saisie et le défilement fluides. Le contenu final
+  // (hors streaming) est toujours affiché sans délai.
+  const deferredContent = useDeferredValue(message.content);
+
   if (message.role === "user") {
     return (
       <div className="animate-rise flex justify-end">
@@ -106,6 +113,8 @@ function MessageItem({ message }: { message: UiMessage }) {
   }
 
   const isWaiting = message.status === "streaming" && message.content.length === 0;
+  const isStreaming = message.status === "streaming";
+  const renderedContent = isStreaming ? deferredContent : message.content;
 
   return (
     <div className="animate-rise flex gap-3">
@@ -132,15 +141,15 @@ function MessageItem({ message }: { message: UiMessage }) {
             <span className="ml-1 text-sm text-muted">Réflexion…</span>
           </div>
         ) : (
-          <div className="whitespace-pre-wrap break-words text-[15px] leading-relaxed text-foreground">
-            {message.content}
-            {message.status === "streaming" && (
+          <>
+            <Markdown content={renderedContent} />
+            {isStreaming && (
               <span
-                className="animate-blink ml-0.5 inline-block h-4 w-[0.5rem] translate-y-0.5 rounded-[2px] bg-foreground/70 align-baseline"
+                className="animate-blink mt-1 inline-block h-4 w-[0.5rem] rounded-[2px] bg-foreground/70"
                 aria-hidden="true"
               />
             )}
-          </div>
+          </>
         )}
 
         {message.status === "stopped" && (
@@ -164,4 +173,4 @@ function MessageItem({ message }: { message: UiMessage }) {
       </div>
     </div>
   );
-}
+});

@@ -203,6 +203,25 @@ export function CheckIcon(props: IconProps) {
   );
 }
 
+/** Copier (deux feuilles superposées). */
+export function CopyIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15V6a2 2 0 0 1 2-2h8" />
+    </svg>
+  );
+}
+
 /** Croix (fermer / annuler / effacer). */
 export function CloseIcon(props: IconProps) {
   return (

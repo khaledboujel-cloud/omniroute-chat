@@ -4,9 +4,10 @@ Application de chat IA en français, construite avec **Next.js (App Router) + Ty
 OmniRoute sert de backend d'inférence unique (API compatible OpenAI) ; le navigateur ne parle **jamais**
 directement à OmniRoute et ne voit **jamais** la clé API.
 
-> **État actuel — passe 2 terminée** : chat en streaming SSE, historique persisté en SQLite
+> **État actuel — passe 3 terminée** : chat en streaming SSE, historique persisté en SQLite
 > (barre latérale rétractable : création, renommage, suppression, recherche, titre généré par l'IA),
-> proxy sécurisé. Voir la feuille de route en §7.
+> rendu Markdown complet (GFM, coloration, bouton « Copier », KaTeX), proxy sécurisé.
+> Voir la feuille de route en §7.
 
 ## 1. Principes
 
@@ -188,10 +189,12 @@ omniroute-chat/
 │  │  ├─ Chat.tsx               # conteneur stateful (historique, envoi, SSE, sidebar)
 │  │  ├─ Sidebar.tsx            # présentational : liste, recherche, renommage, suppression
 │  │  ├─ MessageList.tsx        # présentational : accueil, chargement, messages
+│  │  ├─ Markdown.tsx           # rendu Markdown sans état : GFM, KaTeX, coloration, Copier
 │  │  └─ icons.tsx              # icônes SVG inline
 │  └─ lib/
 │     ├─ api-client.ts          # fetch typé côté navigateur (conversationsApi)
 │     ├─ api-error.ts           # ApiError, errorResponse, readJsonBody (serveur)
+│     ├─ markdown-blocks.ts     # découpage AST en blocs mémoïsables (streaming)
 │     ├─ http.ts                # même-origine, en-têtes no-store (serveur)
 │     ├─ validation.ts          # validateurs (titre, identifiant) (serveur)
 │     ├─ omniroute.ts           # config secrète, appel amont streamé, mapping d'erreurs (serveur)
@@ -218,6 +221,11 @@ omniroute-chat/
   pendant l'envoi, seuls le message optimiste et le placeholder assistant sont ajoutés localement.
   Le serveur enregistre la réponse au fil de l'eau : un rechargement ou un changement de conversation
   ne perd rien.
+- **Rendu Markdown** : `Markdown.tsx` est sans état métier et mémoïsé ; `MessageList.tsx` lui passe
+  le contenu (différé par `useDeferredValue` pendant le streaming). Le document est découpé en blocs
+  de premier niveau par AST (`markdown-blocks.ts`), chaque bloc étant mémoïsé : pendant le flux,
+  seuls le dernier bloc et les données qui changent sont re-rendus. Aucun HTML brut n'est injecté
+  (react-markdown échappe le HTML), les URL passent par `defaultUrlTransform` (pas de `javascript:`).
 - **Génération en cours** : `abortRef`, `streamingRef` (verrou synchrone), `isStreaming`. À `[DONE]`,
   la saisie est libérée immédiatement ; le flux reste ouvert en arrière-plan le temps de l'événement
   `title`. Changer de conversation ou en créer une nouvelle annule la génération en cours (le serveur
@@ -233,8 +241,9 @@ omniroute-chat/
   versionnées et création automatique, barre latérale rétractable (création, renommage, suppression,
   recherche titre + contenu), titre généré par l'IA avec repli, conservation des réponses partielles,
   restauration de la conversation active au rechargement.
-- **Passe 3 — Rendu riche** : Markdown + coloration syntaxique + bouton « Copier » par bloc, tableaux,
-  listes, KaTeX, états de chargement peaufinés.
+- **Passe 3 — Rendu riche ✅** : Markdown GFM + coloration highlight.js + bouton « Copier » par
+  bloc, tableaux, listes, citations, liens sûrs, LaTeX en ligne et en bloc via KaTeX, blocs
+  mémoïsés pour un streaming fluide.
 - **Passe 4 — Modèles & personnalisation** : `GET /api/models` + sélecteur (`auto`, `auto/*`),
   prompt système + presets, température / max tokens, thème clair/sombre/système, raccourcis clavier.
 - **Passe 5 — Actions, fichiers & sécurité** : régénérer / modifier / copier, bouton « Réessayer »,
@@ -253,3 +262,7 @@ omniroute-chat/
 - **Parseur SSE maison** (~100 lignes) : événements typés (`message` / `title`), partagé entre le
   serveur (accumulation) et le client (affichage), sans SDK.
 - **Polices système** : aucun téléchargement externe au build.
+- **Rendu Markdown** : `react-markdown` (React pur, sans `dangerouslySetInnerHTML`), `remark-gfm`,
+  `remark-math` + `rehype-katex` (CSS KaTeX importé localement), `rehype-highlight` avec seulement
+  ~27 langages enregistrés à la demande et `detect: false` pour éviter l'auto-détection coûteuse.
+  La coloration utilise nos variables CSS (`--hl-*`) afin de rester lisible en clair et en sombre.
