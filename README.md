@@ -1,168 +1,170 @@
 # OmniRoute Chat
 
-Chat IA en français, en streaming, propulsé par [OmniRoute](https://github.com/cheaper-inference/OmniRoute) :
-une passerelle open source (MIT) qui regroupe les offres gratuites de dizaines de fournisseurs d'IA
-derrière un seul endpoint compatible OpenAI, avec routage intelligent et bascule automatique en cas de quota épuisé.
+A French-language, streaming AI chat app powered by [OmniRoute](https://github.com/cheaper-inference/OmniRoute):
+an open-source (MIT) gateway that aggregates the free tiers of dozens of AI providers behind a single
+OpenAI-compatible endpoint, with smart routing and automatic failover when a quota runs out.
 
-> **État du projet — passe 4** : chat en streaming SSE avec bouton « Arrêter la génération », historique
-> des conversations persisté en SQLite (barre latérale rétractable : création, renommage, suppression,
-> recherche, titre généré par l'IA), rendu Markdown complet avec coloration, bouton « Copier » et
-> formules LaTeX, sélecteur de modèles OmniRoute, réglages du chat (prompt système et presets,
-> température, longueur maximale) et choix du thème clair/sombre/système, proxy serveur sécurisé.
-> Les actions sur les messages, l'upload, l'export, le rate limiting et Docker arrivent dans les
-> passes suivantes (voir [PLAN.md](PLAN.md)).
+> **Project status — pass 4** : SSE streaming chat with a **Stop generation** button, conversation
+> history persisted in SQLite (collapsible sidebar: create, rename, delete, search, AI-generated
+> titles), full Markdown rendering with syntax highlighting, **Copy** buttons and LaTeX formulas,
+> an OmniRoute model selector, chat settings (system prompt and presets, temperature, max response
+> length) and a light/dark/system theme picker, plus a secure server-side proxy. Message actions,
+> uploads, export, rate limiting and Docker are planned for the next passes (see [PLAN.md](PLAN.md)).
 
-## Fonctionnalités disponibles
+> The app interface is currently in French; this documentation is in English.
 
-- 💬 **Chat en streaming** : les tokens s'affichent en temps réel, bouton **« Arrêter la génération »**.
-  Le texte déjà reçu est conservé même si l'on arrête en cours de route.
-- 🗂️ **Historique des conversations** (SQLite) :
-  - barre latérale rétractable sur ordinateur, tiroir sur mobile ;
-  - **Nouvelle conversation** (elle est créée à l'envoi du premier message) ;
-  - **renommage** en place (validation : 1 à 80 caractères) et **suppression** avec confirmation ;
-  - **recherche** instantanée sur les titres et le contenu des messages ;
-  - **titre généré automatiquement par l'IA** à partir du premier message, avec repli immédiat
-    (titre dérivé du message) si OmniRoute est indisponible ou trop lent — la génération du titre ne
-    bloque jamais l'affichage de la réponse ;
-  - la conversation ouverte est conservée dans l'URL (`?c=<id>`) : un rechargement la restaure.
-- 📝 **Rendu Markdown complet** des réponses : titres, listes, tableaux, citations, liens sûrs,
-  blocs de code colorés (langage affiché + bouton **Copier** avec confirmation accessible), et
-  mathématiques LaTeX en ligne (`$…$`) et en bloc (`$$…$$`) via KaTeX — lisible en thème clair comme
-  sombre, y compris sur mobile. Le streaming reste fluide : le rendu ne casse pas sur un Markdown
-  incomplet (bloc de code ou formule non fermés) et les blocs déjà terminés ne sont pas re-rendus.
-- 🔐 **Clé API OmniRoute exclusivement côté serveur** : le navigateur n'appelle que nos routes API.
-- 🧭 **Sélecteur de modèles** : liste réelle des modèles exposés par OmniRoute (`auto` en tête,
-  variantes `auto/*`, modèles des fournisseurs), chargée à l'ouverture des réglages avec message
-  d'erreur et bouton « Réessayer » si OmniRoute est indisponible. `auto` reste le choix par défaut.
-- 🎛️ **Réglages du chat** (bouton modèle de l'en-tête ou `Ctrl/Cmd+,`) : prompt système libre avec
-  presets (réponse directe, pédagogique, développeur, rédacteur, traducteur), température (0 à 2),
-  longueur maximale de réponse optionnelle (1 à 32 768 tokens), thème clair / sombre / système.
-  Les réglages sont enregistrés dans le navigateur et validés côté serveur à chaque envoi ; le
-  prompt système n'est pas pollué dans l'historique de la conversation.
-- 🌓 **Thème clair, sombre ou système** appliqué avant le premier rendu (pas de flash), y compris
-  pour les blocs de code et les formules LaTeX.
-- ⌨️ **Raccourcis clavier** : `Ctrl/Cmd+,` ouvre les réglages, `Ctrl/Cmd+K` place le focus sur la
-  recherche de l'historique, `Échap` ferme les réglages et le tiroir mobile.
-- ⚠️ Messages d'erreur clairs : OmniRoute injoignable, quota épuisé (429), aucun fournisseur éligible (503)…
-- ⌨️ `Entrée` envoie, `Maj+Entrée` ajoute une ligne ; zone de saisie auto-extensible, auto-scroll intelligent.
-- 📱 Interface responsive, accessible au clavier et aux lecteurs d'écran.
+## Features
 
-## Prérequis
+- 💬 **Streaming chat**: tokens appear in real time, with a **Stop generation** button. Text already
+  received is kept even if you stop mid-response.
+- 🗂️ **Conversation history** (SQLite):
+  - collapsible sidebar on desktop, drawer on mobile;
+  - **New conversation** (created when the first message is sent);
+  - inline **rename** (1–80 characters) and **delete** with confirmation;
+  - instant **search** across titles and message contents;
+  - **AI-generated title** from the first message, with an immediate fallback (title derived from
+    the message) if OmniRoute is unavailable or too slow — title generation never blocks the
+    response;
+  - the open conversation is kept in the URL (`?c=<id>`) and restored on reload.
+- 📝 **Full Markdown rendering** for assistant messages: headings, lists, tables, blockquotes, safe
+  links, syntax-highlighted code blocks (language label + **Copy** button with accessible
+  confirmation), and inline (`$…$`) and block (`$$…$$`) LaTeX math via KaTeX — readable in both light
+  and dark themes, including on mobile. Streaming stays smooth: incomplete Markdown (unclosed code
+  block or formula) does not break the rendering, and completed blocks are not re-rendered.
+- 🔐 **OmniRoute API key stays server-side**: the browser only calls our own API routes.
+- 🧭 **Model selector**: actual list of models exposed by OmniRoute (`auto` first, `auto/*` variants,
+  provider models), loaded when settings are opened, with an error message and **Retry** button if
+  OmniRoute is unavailable. `auto` remains the default.
+- 🎛️ **Chat settings** (header model button or `Ctrl/Cmd+,`): free-form system prompt with presets
+  (direct answer, teaching, senior developer, writer, translator), temperature (0 to 2), optional
+  max response length (1 to 32,768 tokens), light / dark / system theme. Settings are stored in the
+  browser and validated server-side on every send; the system prompt does not leak into the
+  conversation history.
+- 🌓 **Light, dark or system theme** applied before the first paint (no flash), including code blocks
+  and LaTeX formulas.
+- ⌨️ **Keyboard shortcuts**: `Ctrl/Cmd+,` opens settings, `Ctrl/Cmd+K` focuses the history search,
+  `Escape` closes settings and the mobile drawer.
+- ⚠️ Clear error messages: OmniRoute unreachable, quota exhausted (429), no eligible provider (503)…
+- ⌨️ `Enter` sends, `Shift+Enter` adds a new line; auto-growing input and smart auto-scroll.
+- 📱 Responsive interface, keyboard and screen-reader accessible.
 
-- Node.js 20.9 ou plus récent (testé avec Node 24) et npm.
-- OmniRoute installé et démarré (localement ou sur un serveur).
+## Prerequisites
 
-## 1. Installer et démarrer OmniRoute
+- Node.js 20.9 or newer (tested with Node 24) and npm.
+- OmniRoute installed and running (locally or on a server).
+
+## 1. Install and start OmniRoute
 
 ```bash
 npm install -g omniroute
 omniroute
 ```
 
-OmniRoute démarre sur [http://localhost:20128](http://localhost:20128) (dashboard) et expose son API
-compatible OpenAI sur `http://localhost:20128/v1`.
+OmniRoute starts at [http://localhost:20128](http://localhost:20128) (dashboard) and exposes its
+OpenAI-compatible API at `http://localhost:20128/v1`.
 
-## 2. Connecter un fournisseur gratuit et créer une clé
+## 2. Connect a free provider and create a key
 
-1. Ouvrez le dashboard : [http://localhost:20128](http://localhost:20128).
-2. Allez dans **Providers** et connectez un fournisseur dont l'offre gratuite vous convient
-   (clé API du fournisseur ou connexion de compte). OmniRoute basculera automatiquement de l'un à
-   l'autre quand un quota est atteint.
-3. Allez dans **API Keys** (ou **Endpoints**) et créez une clé API OmniRoute. Copiez-la : elle ne
-   sera plus affichée en entier.
+1. Open the dashboard: [http://localhost:20128](http://localhost:20128).
+2. Go to **Providers** and connect a provider whose free tier suits you (provider API key or account
+   sign-in). OmniRoute will automatically fail over between providers when a quota is reached.
+3. Go to **API Keys** (or **Endpoints**) and create an OmniRoute API key. Copy it: it will not be
+   shown in full again.
 
-Vérification rapide en ligne de commande (remplacez `VOTRE_CLE`) :
+Quick command-line check (replace `YOUR_KEY`):
 
 ```bash
-curl http://localhost:20128/v1/models -H "Authorization: Bearer VOTRE_CLE"
+curl http://localhost:20128/v1/models -H "Authorization: Bearer YOUR_KEY"
 ```
 
-## 3. Configurer le site
+## 3. Configure the site
 
 ```bash
 cp .env.example .env.local
 ```
 
-Éditez ensuite `.env.local` :
+Then edit `.env.local`:
 
-| Variable | Rôle | Exemple |
+| Variable | Purpose | Example |
 | --- | --- | --- |
-| `OMNIROUTE_BASE_URL` | URL de base de l'API OmniRoute, terminée par `/v1` | `http://localhost:20128/v1` |
-| `OMNIROUTE_API_KEY` | Clé API créée dans le dashboard OmniRoute | `votre_cle_secrete` |
-| `DATABASE_PATH` *(optionnel)* | Fichier SQLite de l'historique | `./data/chat.db` (défaut) |
+| `OMNIROUTE_BASE_URL` | Base URL of the OmniRoute API, ending with `/v1` | `http://localhost:20128/v1` |
+| `OMNIROUTE_API_KEY` | API key created in the OmniRoute dashboard | `your_secret_key` |
+| `DATABASE_PATH` *(optional)* | SQLite file for conversation history | `./data/chat.db` (default) |
 
-> ⚠️ Les variables OmniRoute ne doivent **jamais** être préfixées par `NEXT_PUBLIC_` : elles ne sont
-> lues que côté serveur, qui ajoute l'en-tête `Authorization` et relaie le flux SSE. `.env.local` est
-> ignoré par Git.
+> ⚠️ OmniRoute variables must **never** be prefixed with `NEXT_PUBLIC_`: they are only read on the
+> server, which adds the `Authorization` header and relays the SSE stream. `.env.local` is ignored
+> by Git.
 
-## 4. Lancer le site
+## 4. Run the site
 
 ```bash
 npm install
 npm run dev
 ```
 
-Ouvrez [http://localhost:3000](http://localhost:3000).
+Open [http://localhost:3000](http://localhost:3000).
 
-Pour une exécution en mode production :
+For a production build:
 
 ```bash
 npm run build
 npm start
 ```
 
-Autres commandes : `npm run lint` (ESLint), `npm run typecheck` (TypeScript).
+Other commands: `npm run lint` (ESLint), `npm run typecheck` (TypeScript).
 
-## 5. Historique et base de données
+## 5. History and database
 
-- **Aucune étape manuelle** : au premier lancement, l'application crée `data/chat.db` (dossier `data/`
-  ignoré par Git), active le mode WAL et applique les migrations SQL versionnées de `drizzle/`.
-- **Migrations** : elles sont générées avec Drizzle Kit et commitées dans `drizzle/`.
+- **No manual step required**: on first launch the app creates `data/chat.db` (the `data/` directory
+  is ignored by Git), enables WAL mode and applies the versioned SQL migrations from `drizzle/`.
+- **Migrations** are generated with Drizzle Kit and committed to `drizzle/`.
   ```bash
-  npm run db:generate   # après modification de src/lib/db/schema.ts → nouveau fichier SQL dans drizzle/
-  npm run db:migrate    # (optionnel) applique les migrations à la base locale sans démarrer le site
+  npm run db:generate   # after changing src/lib/db/schema.ts → new SQL file in drizzle/
+  npm run db:migrate    # (optional) applies migrations to the local database without starting the site
   ```
-- **Repartir de zéro** : arrêtez le site puis supprimez `data/chat.db` (et `data/chat.db-wal`,
-  `data/chat.db-shm`). La base sera recréée au démarrage suivant.
-- **Titres** : le titre de repli est enregistré immédiatement, puis remplacé par le titre IA (modèle
-  `auto/fast`, timeout 8 s) sauf si vous l'avez renommé entre-temps. Un échec de génération est
-  journalisé côté serveur (`[title] … repli sur le titre dérivé`) sans jamais interrompre le chat.
-- **Arrêt en cours de génération** : le texte déjà reçu est enregistré comme message assistant. Les
-  réponses vides ne sont jamais enregistrées.
+- **Starting over**: stop the site, then delete `data/chat.db` (and `data/chat.db-wal`,
+  `data/chat.db-shm`). The database is recreated on the next start.
+- **Titles**: the fallback title is stored immediately, then replaced by the AI title (`auto/fast`
+  model, 8 s timeout) unless you renamed the conversation in the meantime. Generation failures are
+  logged server-side (`[title] … repli sur le titre dérivé`) and never interrupt the chat.
+- **Stopping mid-generation**: text already received is saved as an assistant message. Empty
+  responses are never stored.
 
-## Dépannage
+## Troubleshooting
 
-| Message affiché | Cause probable | Solution |
+| Message shown (French UI) | Likely cause | Fix |
 | --- | --- | --- |
-| « Impossible de joindre OmniRoute… » | OmniRoute n'est pas démarré ou l'URL est fausse | Lancez `omniroute`, vérifiez `OMNIROUTE_BASE_URL` (doit finir par `/v1`). |
-| « Clé API OmniRoute refusée… » | Clé absente, erronée ou révoquée | Recopiez la clé depuis **API Keys** dans `.env.local`, puis redémarrez le site. |
-| « Quota épuisé chez les fournisseurs (429)… » | Toutes les offres gratuites connectées ont atteint leur quota | Réessayez plus tard ou connectez un autre fournisseur dans OmniRoute. |
-| « Aucun fournisseur éligible… (503) » | Aucun fournisseur connecté / tous en échec | Vérifiez les fournisseurs connectés dans le dashboard OmniRoute. |
-| « Le serveur n'est pas configuré… » | `OMNIROUTE_API_KEY` manquante | Renseignez `.env.local` puis redémarrez le serveur. |
-| Le titre reste celui dérivé du premier message | Génération IA du titre en échec ou lente | Consultez les logs du serveur (`[title] …`) ; le chat reste fonctionnel. |
-| Erreur au démarrage liée à `better-sqlite3` | Module natif non chargé | Supprimez `node_modules` et relancez `npm install` (des binaires précompilés sont fournis pour Node 20/22/24). |
+| « Impossible de joindre OmniRoute… » | OmniRoute is not running or the URL is wrong | Start `omniroute`, check `OMNIROUTE_BASE_URL` (must end with `/v1`). |
+| « Clé API OmniRoute refusée… » | Missing, wrong or revoked key | Copy the key from **API Keys** into `.env.local`, then restart the site. |
+| « Quota épuisé chez les fournisseurs (429)… » | All connected free tiers reached their quota | Try again later or connect another provider in OmniRoute. |
+| « Aucun fournisseur éligible… (503) » | No provider connected / all failing | Check connected providers in the OmniRoute dashboard. |
+| « Le serveur n'est pas configuré… » | `OMNIROUTE_API_KEY` is missing | Fill in `.env.local` and restart the server. |
+| The title stays the one derived from the first message | AI title generation failed or was too slow | Check server logs (`[title] …`); chat still works. |
+| Startup error related to `better-sqlite3` | Native module not loaded | Delete `node_modules` and run `npm install` again (prebuilt binaries are provided for Node 20/22/24). |
 
-## Architecture (résumé)
+## Architecture (overview)
 
-- `src/app/api/chat/route.ts` — envoi d'un message : création de conversation si besoin, persistance du
-  message utilisateur, titre IA en parallèle, relais SSE avec accumulation et enregistrement de la
-  réponse, événement `title` après `[DONE]`.
-- `src/app/api/models/route.ts` — liste des modèles OmniRoute relayée et normalisée (`auto` en tête).
-- `src/app/api/conversations/…` — liste + recherche (`GET /api/conversations?q=`), détail, renommage
-  (`PATCH`) et suppression (`DELETE`).
-- `src/components/SettingsPanel.tsx` + `src/lib/settings.ts` / `use-chat-settings.ts` — réglages du
-  chat (modèle, prompt système, température, max tokens, thème) stockés dans le navigateur ;
-  `Chat.tsx` reste l'unique propriétaire de l'état métier.
-- `src/lib/db/` — schéma Drizzle, ouverture SQLite + migrations automatiques, et toutes les requêtes
-  (seule couche qui touche à la base).
-- `src/lib/title.ts` — titre de repli, nettoyage du titre IA, génération via OmniRoute.
-- `src/lib/omniroute.ts` — configuration secrète, appel amont et traduction des erreurs (401/403, 429, 503, réseau…).
-- `src/lib/sse.ts` — parseur SSE incrémental (événements `message` / `title`) et extraction des deltas.
-- `src/components/Chat.tsx` — unique conteneur stateful ; `Sidebar.tsx` et `MessageList.tsx` sont présentational.
-- `PLAN.md` — architecture détaillée, schéma de base, contrat d'API et feuille de route.
+- `src/app/api/chat/route.ts` — send a message: create a conversation if needed, persist the user
+  message, generate the AI title in parallel, relay SSE while accumulating and storing the response,
+  emit the `title` event after `[DONE]`.
+- `src/app/api/models/route.ts` — OmniRoute model list relayed and normalized (`auto` first).
+- `src/app/api/conversations/…` — list + search (`GET /api/conversations?q=`), details, rename
+  (`PATCH`) and delete (`DELETE`).
+- `src/components/SettingsPanel.tsx` + `src/lib/settings.ts` / `use-chat-settings.ts` — chat settings
+  (model, system prompt, temperature, max tokens, theme) stored in the browser; `Chat.tsx` remains
+  the single owner of business state.
+- `src/lib/db/` — Drizzle schema, SQLite opening + automatic migrations, and all queries (the only
+  layer touching the database).
+- `src/lib/title.ts` — fallback title, AI title cleanup, generation via OmniRoute.
+- `src/lib/omniroute.ts` — secret configuration, upstream calls and error mapping (401/403, 429, 503,
+  network…).
+- `src/lib/sse.ts` — incremental SSE parser (`message` / `title` events) and delta extraction.
+- `src/components/Chat.tsx` — the only stateful container; `Sidebar.tsx`, `MessageList.tsx` and
+  `SettingsPanel.tsx` are presentational.
+- `PLAN.md` — detailed architecture, database schema, API contract and roadmap.
 
-## Déploiement
+## Deployment
 
-À venir (dernière passe) : `Dockerfile` et `docker-compose.yml` pour héberger le site **et** OmniRoute
-ensemble (avec un volume pour `data/chat.db`), puisqu'OmniRoute doit être joignable par le serveur
-Next.js pour que le site fonctionne en ligne.
+Coming in the final pass: `Dockerfile` and `docker-compose.yml` to host the site **and** OmniRoute
+together (with a volume for `data/chat.db`), since OmniRoute must be reachable by the Next.js server
+for the site to work online.
